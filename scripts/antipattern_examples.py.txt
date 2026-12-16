@@ -1,0 +1,301 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# Each rule fires on its example and stays quiet on its bounded counterpart.
+import os
+
+import duckdb
+import subprocess
+from subprocess import run as direct_run
+from pathlib import Path
+
+from wk.core import spawn
+
+
+def watch(argv, event, ROOT):
+    # A child process needs both a time limit and an appropriate window mode.
+    # ruleid: child-without-no-window, call-without-timeout
+    done = subprocess.run(argv, cwd=ROOT, env={**os.environ, "CLAUDE_CODE_SESSION_ID": str(event["session_id"])}, stdin=subprocess.DEVNULL)
+    # ok: child-without-no-window
+    # ruleid: call-without-timeout
+    done = spawn.run(argv, cwd=ROOT, env={**os.environ, "CLAUDE_CODE_SESSION_ID": str(event["session_id"])}, stdin=subprocess.DEVNULL)
+    # ok: child-without-no-window
+    # ruleid: call-without-timeout
+    done = subprocess.run(argv, cwd=ROOT, creationflags=subprocess.CREATE_NO_WINDOW)
+    # ruleid: child-without-no-window, call-without-timeout
+    direct_run(argv)
+    return done
+
+
+def unpacked(argv, flags, where, *args, **options):
+    # Unpacked options alone do not prove that either setting is present.
+    kept = {"timeout": 30}
+    # ruleid: child-without-no-window, call-without-timeout
+    subprocess.run(argv, **kept)
+    # ruleid: child-without-no-window, call-without-timeout
+    subprocess.run(["git", "-C", str(where), *args], capture_output=True, **options)
+    opts = {"cwd": where, "creationflags": flags}
+    # ok: child-without-no-window
+    # ruleid: call-without-timeout
+    subprocess.check_output(argv, **opts)
+    quiet = dict(capture_output=True, creationflags=flags)
+    # ok: child-without-no-window
+    # ruleid: call-without-timeout
+    subprocess.run(argv, **quiet)
+    options.setdefault("creationflags", flags)
+    # ok: child-without-no-window
+    # ruleid: call-without-timeout
+    return subprocess.run(["git", "-C", str(where), *args], capture_output=True, **options)
+
+
+def copy(source, unreadable):
+    # A directory walk must report unreadable entries.
+    # ruleid: walk-without-onerror
+    for folder, dirs, files in os.walk(source):
+        pass
+    # ok: walk-without-onerror
+    for folder, dirs, files in os.walk(source, onerror=unreadable):
+        pass
+
+
+def receipts(base: Path, days, folder):
+    # A glob can hide filesystem errors from the caller.
+    # ruleid: glob-suppresses-oserror
+    found = [p for day in days for p in (base / f"{day:%Y-%m}" / f"{day:%Y-%m-%d}").glob("*/*/pytest/*/tests.jsonl")]
+    # ruleid: glob-suppresses-oserror
+    found += list((base / "active").rglob("tests.jsonl"))
+    # ok: glob-suppresses-oserror
+    with os.scandir(folder) as entries:
+        found += [entry.path for entry in entries]
+    return found
+
+
+# Each wait rule fires on its unbounded example and stays quiet on its bounded counterpart.
+import itertools
+import threading
+import time
+from time import sleep as nap
+
+from wk.core import wait
+
+
+def waits(argv, process, ready, path, stop, send, lock, log):
+    # product decision: bounded sleep
+    nap(5)  # an aliased sleep is a sleep
+    # product decision: bounded sleep
+    wait.pause(5, stop=stop)
+    # ruleid: call-without-timeout
+    spawn.run(argv, stdin=subprocess.DEVNULL)
+    # ruleid: call-without-timeout, child-without-no-window
+    subprocess.check_output(argv, creationflags=0, timeout=None)  # None is no bound
+    # ruleid: call-without-timeout
+    process.communicate()
+    # ok: call-without-timeout
+    process.communicate(b"", 5)  # a positional timeout is a timeout
+    # ruleid: poll-without-deadline
+    while not ready():
+        stop.wait(1)
+    # ok: poll-without-deadline
+    while not stop.wait(1):  # the stop-event form ends when stopped
+        ready()
+    # ok: poll-without-deadline
+    while not stop.is_set():  # so does a loop that tests its stop event
+        wake.wait(1)
+    # ok: poll-without-deadline
+    while not done():  # perf_counter is a monotonic clock too
+        if time.perf_counter() > late:
+            raise TimeoutError
+        stop.wait(1)
+    # ruleid: busy-wait
+    while not path.exists():
+        pass
+    # ok: busy-wait
+    wait.wait_until(lambda left: path.exists(), timeout=60, what="the file")
+    # ruleid: retry-without-bound
+    for attempt in itertools.count():
+        send()
+    # ok: retry-without-bound
+    for attempt in range(5):
+        send()
+    # ruleid: wall-clock-deadline
+    late = time.time() + 60
+    # ok: wall-clock-deadline
+    late = time.monotonic() + 60
+    # ok: deadline-reset-in-loop
+    while time.monotonic() < late:
+        send()
+    # ok: while-true-without-deadline
+    # ruleid: deadline-reset-in-loop
+    while True:
+        late = time.monotonic() + 60  # set again on every pass: never reached
+        if time.monotonic() > late:
+            break
+    with lock:
+        # ruleid: blocking-under-lock
+        process.wait(5)
+    with lock:
+        # ok: blocking-under-lock
+        argv.append("--fast")
+
+    def serve():
+        # ruleid: while-true-without-deadline
+        while True:  # a thread target with no stop event
+            send()
+    threading.Thread(target=serve).start()
+    # ruleid: while-true-without-deadline
+    while True:  # a clock it only mentions is no bound
+        log(time.monotonic())
+
+
+def bulk_reads(con):
+    # A bulk read leaves DuckDB as Arrow; a lookup of a few values is fetchone or an aggregate.
+    # ruleid: fetchall-rows-into-python
+    names = {row[0] for row in con.execute("SELECT name FROM t").fetchall()}
+    # ruleid: fetchall-rows-into-python
+    for listing, value in con.execute("SELECT * FROM bars").fetchall():
+        use(listing, value)
+    rows = con.execute("SELECT * FROM bars").fetchall()
+    # ruleid: fetchall-rows-into-python
+    out = [dict(zip(cols, row)) for row in rows]
+    # ruleid: fetchall-rows-into-python
+    mapping = dict(con.execute("SELECT k, v FROM m").fetchall())
+    pairs = con.execute("SELECT k, v FROM m").fetchall()
+    # ruleid: fetchall-rows-into-python
+    held = dict(pairs)
+    # ruleid: fetchall-rows-into-python
+    kept = {k for k, v in pairs if v}
+    # ruleid: fetchall-rows-into-python
+    kept_map = {k: v for k, v in pairs if v}
+    # ok: fetchall-rows-into-python
+    table = con.execute("SELECT * FROM bars").to_arrow_table()
+    # ok: fetchall-rows-into-python
+    (count,) = con.execute("SELECT count(*) FROM bars").fetchone()
+    # ok: fetchall-rows-into-python
+    first = con.execute("SELECT path FROM duckdb_databases()").fetchall()[0][0]
+    return names, out, mapping, held, kept, kept_map, table, count, first
+
+
+def opened(path, storage):
+    # An instance is opened through the storage port, which counts it and keeps it for its session.
+    # ruleid: duckdb-open-outside-the-storage-port
+    direct = duckdb.connect(str(path), read_only=True)
+    # ok: duckdb-open-outside-the-storage-port
+    ported = storage.connect(str(path), read_only=True)
+    return direct, ported
+
+
+def held_locks(locks, os):
+    held = []
+    # ruleid: exclusive-create-lock
+    try:
+        for lock in locks:
+            with lock.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(f"collection pid={os.getpid()}\n")
+            held.append(lock)
+    finally:
+        for lock in reversed(held):
+            lock.unlink()
+
+
+def node_sweep_lock(root, owner):
+    lock = root / ".node-sweep.lock"
+    # ruleid: exclusive-create-lock
+    with lock.open("x", encoding="utf-8") as stream:
+        stream.write(owner)
+    try:
+        yield
+    finally:
+        if lock.read_text(encoding="utf-8") == owner:
+            lock.unlink()
+
+
+def token_lock(path, os):
+    # ruleid: exclusive-create-lock
+    handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        yield handle
+    finally:
+        os.close(handle)
+        os.unlink(path)
+
+
+def linked_part(part, target, data, os):
+    # ok: exclusive-create-lock
+    with part.open("xb") as output:
+        output.write(data)
+    try:
+        os.link(part, target)
+    finally:
+        part.unlink()
+
+
+def builtin_lock(path, os):
+    # ruleid: exclusive-create-lock
+    with open(path, "x", encoding="utf-8") as stream:
+        stream.write("held")
+    try:
+        yield
+    finally:
+        os.remove(path)
+
+
+def token_path_unlink(path, os):
+    # ruleid: exclusive-create-lock
+    handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        yield handle
+    finally:
+        os.close(handle)
+        path.unlink()
+
+
+def logged_sentinel(lock, log):
+    # ruleid: exclusive-create-lock
+    with lock.open("x", encoding="utf-8") as stream:
+        stream.write("held")
+    try:
+        log(lock)
+    finally:
+        lock.unlink()
+
+
+def record_batch(records, staging):
+    made = []
+    # ok: exclusive-create-lock
+    try:
+        for record in records:
+            with record.open("x", encoding="utf-8") as stream:
+                stream.write("kept")
+            made.append(record)
+    finally:
+        for leftover in staging.iterdir():
+            leftover.unlink()
+
+
+def unrelated_cleanup(receipt, scratch):
+    # ok: exclusive-create-lock
+    with receipt.open("x", encoding="utf-8") as stream:  # a kept receipt; the finally removes scratch only
+        stream.write("kept")
+    try:
+        return receipt
+    finally:
+        scratch.unlink()
+
+
+def create_once(pending, record, lock_byte):
+    # ok: exclusive-create-lock
+    with pending.open("x", encoding="utf-8") as stream:  # a create-once record: never unlinked as a hold
+        stream.write(record)
+    # ok: exclusive-create-lock
+    with pending.with_suffix(".guard").open("ab") as handle:  # the repair: an OS lock on an opened file
+        lock_byte(handle)
+        return record
+
+
+def hashed_rows(connection, sql_row_hashes, stage):
+    # ruleid: sql-row-hash-udf
+    commented = connection.sql(f'SELECT "Alphalattice_Blake3" /* a note */ (wire) FROM {stage}')
+    # ruleid: sql-row-hash-udf
+    plain = connection.sql("SELECT alphalattice_blake3(wire) AS h FROM stage")
+    # ok: sql-row-hash-udf
+    # A mention outside a string, such as this comment on alphalattice_blake3, is allowed.
+    owned = sql_row_hashes(connection, f"SELECT wire AS h FROM {stage}", hashed=("h",))
+    return commented, plain, owned

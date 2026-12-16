@@ -1,0 +1,2624 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+"""Conditional-decision QA composition of the existing advancement Task.
+
+The common-watermark contract remains distinct: a decision can be ready while
+its future outcome is absent. This composition calls the same standalone domain
+steps, never admits child Tasks, and keeps timestamped intermediate results in
+the existing advancement store until the Portfolio branch is ready to expose.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import date, datetime
+from functools import partial
+from pathlib import Path
+from sys import getsizeof
+from typing import Any, Literal, Protocol, Self, cast
+from uuid import UUID
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from alphalattice.capabilities.data.calendar import calendar_read_scope
+from alphalattice.capabilities.domain_contracts.bounded_memo import BoundedMemo
+from alphalattice.capabilities.domain_contracts.identity import canonical_hash, schema_structure
+from alphalattice.capabilities.domain_contracts.identity_successors import is_current
+from alphalattice.capabilities.domain_contracts.project_layout import (
+    resolve_playpen_root,
+    runtime_json,
+)
+from alphalattice.capabilities.domain_contracts.sealing import (
+    scoped_model_digest,
+    seal_model_from_dump,
+)
+from alphalattice.capabilities.domain_contracts.source_identity import (
+    source_role_acquisition,
+    source_rule_closure_hash,
+)
+from alphalattice.capabilities.domain_contracts.spans import span
+from alphalattice.capabilities.portfolio_inputs.tradability.surface import (
+    decision_eligible_at_close,
+)
+from alphalattice.control.data_platform.maintenance.contracts import (
+    WorkspaceDataUpdatePlan,
+    WorkspaceDataUpdateReceipt,
+)
+from alphalattice.control.data_platform.readiness import _latest_common_us_session
+from alphalattice.control.product_host.composition.portfolio_application import (
+    PLAN_FIELDS as PORTFOLIO_PLAN_FIELDS,
+)
+from alphalattice.control.product_host.composition.portfolio_updates import (
+    PLAN_FIELDS as DECISION_PLAN_FIELDS,
+)
+from alphalattice.control.product_host.composition.portfolio_updates import (
+    PortfolioUpdateApplication,
+    PortfolioUpdatePlan,
+    record_forward_days,
+)
+from alphalattice.control.product_host.composition.portfolio_updates import (
+    _implementation_hash as decision_identity,
+)
+from alphalattice.control.product_host.composition.research_workspace import (
+    ResearchWorkspaceScoreInput,
+    manifest_fields_hash,
+)
+from alphalattice.control.product_host.composition.strategy_calibration import (
+    PLAN_FIELDS as CALIBRATION_PLAN_FIELDS,
+)
+from alphalattice.control.product_host.composition.strategy_calibration import (
+    STAGES as CALIBRATION_STAGES,
+)
+from alphalattice.control.product_host.composition.strategy_calibration import (
+    CalibrationPlan,
+)
+from alphalattice.control.product_host.composition.strategy_calibration import (
+    _implementation_hash as calibration_identity,
+)
+from alphalattice.control.product_host.composition.strategy_score_inputs import (
+    PreparedWorkspaceComponentInputs,
+    StepBackings,
+    workspace_input_status,
+    workspace_score_source_identity,
+)
+from alphalattice.control.product_host.composition.strategy_scoring import (
+    PLAN_FIELDS as SCORE_PLAN_FIELDS,
+)
+from alphalattice.control.product_host.composition.strategy_scoring import (
+    STAGES as SCORE_STAGES,
+)
+from alphalattice.control.product_host.composition.strategy_scoring import (
+    StrategyScorePlan,
+)
+from alphalattice.control.product_host.composition.strategy_scoring import (
+    _implementation_hash as scoring_identity,
+)
+from alphalattice.control.product_host.composition.task_kinds import (
+    DECISION_ADVANCEMENT_SCHEMA,
+)
+from alphalattice.control.product_host.maintenance.data_update import (
+    _STAGES as DATA_STAGES,
+)
+from alphalattice.control.product_host.maintenance.data_update import (
+    PLAN_FIELDS as DATA_PLAN_FIELDS,
+)
+from alphalattice.control.product_host.maintenance.data_update import (
+    InputStatus,
+    WorkspaceDataUpdateApplication,
+    carried_input_statuses,
+    carrying_input_status,
+    owner_answer,
+    read_workspace_inputs,
+    score_source_identity,
+)
+from alphalattice.control.product_host.storage.inventory import require_storage_capacity
+from alphalattice.control.task_control.carried import carried_by
+from alphalattice.control.task_control.contracts import (
+    START_REFUSALS,
+    ResearchGoal,
+    ResearchPlan,
+    TaskEvidence,
+    TaskExecution,
+    TaskExecutionCompatibility,
+    TaskInputEnvelope,
+    TaskLifecycle,
+    TaskRecord,
+    TaskReplan,
+    TaskStartRefused,
+    WorkItemDefinition,
+    WorkItemLifecycle,
+    failure_code_from,
+)
+from alphalattice.control.task_control.runner import (
+    StageDisposition,
+    StageExecutionResult,
+)
+from alphalattice.control.workspace_runtime.content_store import (
+    CommittedIndex,
+    CommittedKind,
+    verified_array_read_scope,
+    verified_model_read_scope,
+    verified_request_value,
+)
+from alphalattice.foundation.causal_outcomes.execution.contracts import LocalQAMarketSnapshot
+from alphalattice.foundation.causal_outcomes.execution.readers import (
+    PreparedLocalQASnapshotRows,
+    local_qa_prefix,
+    planned_local_qa_schedule,
+    read_local_qa_market_snapshot,
+)
+from alphalattice.foundation.data_layer.history_alpha_scores import ScoreStagePublication
+from alphalattice.foundation.data_layer.history_runtime import opened_log
+from alphalattice.foundation.market_data_ops.storage.duckdb import MarketDataRepository
+from alphalattice.interface.local_application.dispatcher import CommandAdmission
+from alphalattice.interface.local_application.questions import network_question
+from alphalattice.investment.alpha_research.publication.contracts import (
+    FrozenComponentScoreSnapshot,
+    FrozenFeaturePreparation,
+)
+from alphalattice.investment.alpha_research.scores.model_renewal import (
+    AdmittedRenewingInference,
+    AlphaModelSetPublication,
+    verified_lifecycle_admissions,
+)
+from alphalattice.investment.portfolio_strategy_lab.application.advancement_task import (
+    ADVANCEMENT_TASK_KIND,
+)
+from alphalattice.investment.portfolio_strategy_lab.application.calibration import (
+    BoolArray,
+    PreparedPortfolioBookInput,
+    PreparedPortfolioComponentInput,
+    compile_ew_component_input,
+    load_observations,
+    select_calibration_scores,
+)
+from alphalattice.investment.portfolio_strategy_lab.application.decision_updates import (
+    ForwardBookProvider,
+    PortfolioDecisionCheckpoint,
+    PortfolioUpdatePublication,
+    advance_decision_state,
+    planned_claim,
+)
+from alphalattice.investment.portfolio_strategy_lab.application.strategy_package import (
+    recipe_hashes_match,
+)
+from alphalattice.investment.portfolio_strategy_lab.publication.advancement_ledger import (
+    AdvancementLedgerStore,
+)
+from alphalattice.investment.portfolio_strategy_lab.reporting.static import render_decision_update
+from alphalattice.kernel.resources import register_task_resource
+
+SCHEMA = DECISION_ADVANCEMENT_SCHEMA
+STAGES = (
+    "verify_request",
+    "update_inputs",
+    "seal_inputs",
+    "prepare_scores",
+    "prepare_calibration",
+    "advance_book",
+    "publish_readback",
+)
+PLAN_FIELDS = tuple(
+    sorted(
+        {
+            *PORTFOLIO_PLAN_FIELDS,
+            *DATA_PLAN_FIELDS,
+            *SCORE_PLAN_FIELDS,
+            *CALIBRATION_PLAN_FIELDS,
+            *DECISION_PLAN_FIELDS,
+            "experiment_inputs",
+            "data_decision_rule",  # the scores' rebase agreement (strategy_score_inputs)
+        }
+    )
+)
+"""The manifest fields a research update reads: the strategy it serves, the data update it
+runs, each stage owner's fields (scores, calibration, decision updates), the research inputs
+and the data decision rule its scores rebase by. Its plan binds these, never the whole
+manifest (OW10), so another owner's publication of fields it does not read (an Evidence
+review binding, a model's training inputs) leaves a planned update startable."""
+
+
+_IMPLEMENTATION_ROLE = "product_host.conditional_decision_advancement"
+RESUMED_OWN_MOVE = "research_update.resumed_own_move"
+_COMPLETED_OWN_MOVE = "completed_data_update"
+
+
+def start_refusal(task: TaskRecord, error: ValueError) -> ValueError:
+    """The update's start check's refusal as its start meets it: a queued Task's refusal in
+    START_REFUSALS ends it there (`TaskStartRefused`); any other, and one owed its recovery,
+    stands as raised."""
+    refused: ValueError = error
+    if task.lifecycle is TaskLifecycle.QUEUED and str(error) in START_REFUSALS:
+        refused = TaskStartRefused(str(error))
+    return refused
+
+
+def latest_per_recipe(
+    completed: tuple[tuple[FrozenComponentScoreSnapshot, ...], ...],
+) -> tuple[int, ...]:
+    """The completed updates holding a recipe's latest score, by their position.
+
+    A recipe is a package and a component recipe; its latest score has the latest formation
+    session, and every update holding one is named, ties included.
+    """
+    latest: dict[tuple[str, str], date] = {}
+    for scores in completed:
+        for score in scores:
+            key = (score.strategy_package_hash, score.component_recipe_hash)
+            latest[key] = max(latest.get(key, score.formation_session), score.formation_session)
+    return tuple(
+        index
+        for index, scores in enumerate(completed)
+        if any(
+            score.formation_session
+            == latest[(score.strategy_package_hash, score.component_recipe_hash)]
+            for score in scores
+        )
+    )
+
+
+_REQUEST_SOURCE: ContextVar[list[InputStatus] | None] = ContextVar("request_source", default=None)
+"""Within one plan request, the workspace's input status as its first read found it: the plan
+compares its source with every prior plan it weighs, and reads the input status whole once."""
+
+
+class _Sealed(BaseModel):  # type: ignore[misc]
+    """A record sealed by the canonical hash of its JSON: hashed once in its stage, where it is
+    made or read, and checked again in full when read anywhere else."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    content_hash: str
+
+    @classmethod
+    def create(cls, **values: object) -> Self:
+        return seal_model_from_dump(cls, values, field="content_hash")
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def identity(self) -> Self:
+        if self.content_hash != scoped_model_digest(self, "content_hash", digest=canonical_hash):
+            raise ValueError("research_update.identity_invalid")
+        return self
+
+
+class DecisionAdvancementPlan(_Sealed):
+    """Bind exact QA checkpoint, component score requests, data plan and numerical owners."""
+
+    purpose: Literal["CONDITIONAL_DECISION_QA"] = "CONDITIONAL_DECISION_QA"
+    workspace_manifest_hash: str
+    catalog_hash: str
+    package_id: str
+    score_binding: ResearchWorkspaceScoreInput | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    score_bindings: tuple[ResearchWorkspaceScoreInput, ...] = Field(
+        default=(), exclude_if=lambda v: not v
+    )
+    checkpoint_hash: str
+    parent_hash: str | None
+    target: date
+    decision_sessions: tuple[date, ...]
+    score_sessions: tuple[date, ...]
+    score_requests: tuple[tuple[int, date], ...] = Field(default=(), exclude_if=lambda v: not v)
+    history_score_hashes: tuple[str, ...]
+    data_plan: WorkspaceDataUpdatePlan
+    implementation_hash: str
+    score_implementation_hash: str
+    calibration_implementation_hash: str
+    decision_implementation_hash: str
+
+    @property
+    def bindings(self) -> tuple[ResearchWorkspaceScoreInput, ...]:
+        """Read explicit component bindings or the supported single-binding representation.
+
+        Returns:
+            Ordered component bindings, or the retained singleton.
+        """
+        return self.score_bindings or (() if self.score_binding is None else (self.score_binding,))
+
+    @property
+    def requests(self) -> tuple[tuple[int, date], ...]:
+        """Read explicit component/session requests or project singleton score sessions.
+
+        Returns:
+            Ordered component-index/session pairs; single-binding compatibility uses index zero.
+        """
+        return (
+            self.score_requests
+            if self.score_bindings
+            else tuple((0, day) for day in self.score_sessions)
+        )
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def binding_axis(self) -> Self:
+        """Require one coherent component binding representation and unique admitted requests.
+
+        Returns:
+            This contract after its declared consistency checks.
+
+        Raises:
+            ValueError: Single/multiple bindings are ambiguous, package/component axes differ or
+                request indices/sessions are invalid.
+        """
+        if (
+            (self.score_binding is None) == (not self.score_bindings)
+            or any(b.strategy_package_id != self.package_id for b in self.bindings)
+            or len({b.component_id for b in self.bindings}) != len(self.bindings)
+        ):
+            raise ValueError("research_update.component_binding_axis_invalid")
+        if len(set(self.requests)) != len(self.requests) or any(
+            not 0 <= i < len(self.bindings) or d not in self.score_sessions
+            for i, d in self.requests
+        ):
+            raise ValueError("research_update.score_request_axis_invalid")
+        return self
+
+
+class DecisionAdvancementStep(_Sealed):
+    """Retain exact advancement plan/stage products and source identity for durable readback."""
+
+    plan_hash: str
+    step: str
+    products: tuple[str, ...]
+    source_hash: str
+
+
+def task_contract(
+    plan: DecisionAdvancementPlan,
+) -> tuple[TaskInputEnvelope, ResearchGoal, ResearchPlan]:
+    """Construct the exact task envelope, goal and ordered advancement workflow.
+
+    Args:
+        plan: Sealed admitted decision advancement plan.
+
+    Returns:
+        Task input, research goal and workflow bound to the declared stages/schema.
+    """
+    envelope = TaskInputEnvelope.create(
+        task_kind=ADVANCEMENT_TASK_KIND,
+        input_schema_id=SCHEMA,
+        payload={"plan": plan.model_dump(mode="json")},
+    )
+    goal = ResearchGoal.create(
+        goal_kind="ADVANCE_CONDITIONAL_DECISION_QA",
+        input_hash=envelope.input_hash,
+        deliverable_kind="PortfolioUpdatePublication",
+        summary="Update captured inputs, catch up in order, publish one complete QA branch.",
+    )
+    workflow = ResearchPlan.create(
+        goal_hash=goal.goal_hash,
+        workflow_definition_hash=canonical_hash(STAGES),
+        verifier_catalog_hash=canonical_hash([SCHEMA, STAGES]),
+        work_items=tuple(
+            WorkItemDefinition.create(
+                stage_id=s, dependency_ids=STAGES[:i], verifier_id=SCHEMA + "." + s
+            )
+            for i, s in enumerate(STAGES)
+        ),
+    )
+    return envelope, goal, workflow
+
+
+class _Cancelled(Exception):
+    pass
+
+
+class _Deferred(Exception):
+    """The provider asked the data stage to wait: the update waits with it."""
+
+    def __init__(self, result: StageExecutionResult) -> None:
+        super().__init__(result.failure_code)
+        self.result = result
+
+
+_DECISION_STAGES = CommittedKind(
+    "decision-stages", "decision-stages", DecisionAdvancementStep, "content_hash"
+)
+_DECISION_CANDIDATES = CommittedKind(
+    "decision-candidates", "decision-candidates", PortfolioUpdatePublication, "content_hash"
+)
+
+
+class OwnMoveSuccessor(_Sealed):
+    """The ledger row naming the successor made by an update's own Data cycle."""
+
+    purpose: Literal["OWN_MOVE_SUCCESSOR"] = "OWN_MOVE_SUCCESSOR"
+    plan_hash: str
+    from_checkpoint_hash: str
+    to_checkpoint_hash: str
+    reason: str
+    cycle_id: str
+    owner_task: str
+    added_listing_ids: tuple[str, ...]
+
+
+_OWN_MOVES = CommittedKind(
+    "decision-own-moves", "decision-own-moves", OwnMoveSuccessor, "content_hash"
+)
+
+
+def _record_key(plan: DecisionAdvancementPlan, part: str | int) -> str:
+    """Where one record of a plan is kept: its stage's by name, its later own moves' by place."""
+    key: str = canonical_hash([plan.content_hash, part])
+    return key
+
+
+def _move_key(plan: DecisionAdvancementPlan, place: int) -> str:
+    """Where a plan's own move is kept: the first under the plan, as earlier builds wrote it."""
+    return _record_key(plan, place) if place else plan.content_hash
+
+
+_VerifiedFeatures = tuple[
+    dict[tuple[str, str, tuple[str, ...]], StrategyScorePlan],
+    dict[str, FrozenFeaturePreparation],
+]
+"""The Feature plans and preparations one execution of a Task verified."""
+
+
+def _advancement_identities() -> tuple[str, str, str, str]:
+    with source_role_acquisition():
+        # This file decides which publications feed scoring and calibration; Task
+        # Control's runner and registry, formerly tracked here,
+        # decide lifecycles and no number.
+        own = source_rule_closure_hash(
+            root=resolve_playpen_root(Path(__file__)),
+            semantic_owner="product_host",
+            numerical_role="CONDITIONAL_DECISION_ADVANCEMENT",
+            tracked_paths=(
+                "src/alphalattice/control/product_host/composition/decision_advancement.py",
+            ),
+        )
+        score, calibration, decision = (
+            scoring_identity(),
+            calibration_identity(),
+            decision_identity(),
+        )
+    return str(canonical_hash([own, score, calibration, decision])), score, calibration, decision
+
+
+class SelectedDailySizing(Protocol):
+    """Prepare and open the installed Portfolio book on sealed Daily inputs."""
+
+    def prepare(
+        self,
+        checkpoint: PortfolioDecisionCheckpoint,
+        base: PreparedPortfolioComponentInput,
+        *,
+        check_cancelled: Callable[[], None],
+    ) -> PreparedPortfolioComponentInput:
+        """Seal the selected policy's formation inputs before opening it."""
+        ...
+
+    @property
+    def open_book(self) -> ForwardBookProvider:
+        """The installed policy's executor on the prepared formation."""
+        ...
+
+
+class DecisionAdvancementApplication:
+    """One advancement schema, composed into the existing dispatcher and ledger."""
+
+    task_kind = ADVANCEMENT_TASK_KIND
+    replans = (
+        TaskReplan(
+            task_kind=ADVANCEMENT_TASK_KIND,
+            preview="RESEARCH_UPDATE_PLAN",
+            admitting="RESEARCH_UPDATE_RUN",
+        ),
+    )
+    """The re-plan of the Task kind this owner admits, which the recovery view offers."""
+
+    def __init__(
+        self,
+        updates: PortfolioUpdateApplication,
+        data: WorkspaceDataUpdateApplication,
+        *,
+        selected_sizing: SelectedDailySizing | None = None,
+    ) -> None:
+        """Compose decision, data, scoring and calibration owners for durable QA updates.
+
+        The application registers its completed score/input readbacks with the retained
+        scoring/calibration owners.
+
+        Args:
+            updates: Portfolio update owner retaining checkpoint, session and clock.
+            data: Workspace data transition owner.
+            selected_sizing: Composed owner for installed selected Portfolio books.
+        """
+        self.updates, self.data = updates, data
+        self.selected_sizing = selected_sizing
+        self.calibration, self.scoring = updates.calibration, updates.calibration.scoring
+        self.session, self.clock = updates.session, updates.clock
+        self.ledger = AdvancementLedgerStore(self.session.workspace / "runtime" / "artifacts")
+        self.index = CommittedIndex(self.ledger.root, self.ledger.content)
+        self.scoring.legacy_daily_publication = self._legacy_daily_publication
+        self.scoring.additional_publications = self._completed_scores
+        self.calibration.additional_input = self._completed_input
+        data.cycle_owner = self._cycle_owner
+        self._waiting: dict[str, tuple[UUID, str, datetime]] = {}
+        # A stopped Task `resuming` confirmed on its own move, by plan: its id and version.
+        self._confirmed: dict[str, tuple[UUID, str]] = {}
+        # Each running Task's Feature steps as its current execution verified them, carried to
+        # that execution's later stages in this process (task_control.carried).
+        self._verified: dict[UUID, tuple[UUID, _VerifiedFeatures]] = {}
+        # One execution's input statuses as it read them, rechecked by their revisions in its later
+        # stages in this process; its resource lifetime's end, whatever ends it, releases them.
+        self._inputs: tuple[UUID, BoundedMemo[tuple[Path, object, bool], InputStatus]] | None = None
+
+    def implementation(self) -> str:
+        """Bind advancement rule syntax and its scoring, calibration and decision owner identities.
+
+        Returns:
+            Exact combined implementation identity; operational task runner state is outside
+            numerical meaning.
+        """
+        return _advancement_identities()[0]
+
+    def _load[M: BaseModel](
+        self, category: str, identity: str, model: type[M], field: str = "content_hash"
+    ) -> M:
+        if (
+            category == "market-inputs"
+            and field == "content_hash"
+            and model is LocalQAMarketSnapshot
+        ):
+            return cast(M, self.ledger.load_decision_observation(identity))
+        return self.ledger.content.load_model(
+            category=category, content_hash=identity, model=model, identity_field=field
+        )
+
+    def _save(self, category: str, value: BaseModel, field: str = "content_hash") -> str:
+        if (
+            category == "market-inputs"
+            and field == "content_hash"
+            and isinstance(value, LocalQAMarketSnapshot)
+        ):
+            return self.ledger.publish_decision_observations(value)[0]
+        return self.ledger.content.publish_model(
+            category=category, value=value, identity_field=field
+        )
+
+    def _step(self, plan: DecisionAdvancementPlan, step: str) -> DecisionAdvancementStep | None:
+        value = self.index.open(_DECISION_STAGES, _record_key(plan, step))
+        if value is not None and (value.plan_hash != plan.content_hash or value.step != step):
+            raise ValueError("research_update.stage_binding_invalid")
+        return value
+
+    def _need(self, plan: DecisionAdvancementPlan, step: str) -> DecisionAdvancementStep:
+        value = self._step(plan, step)
+        if value is None:
+            raise ValueError("research_update.stage_missing:" + step)
+        return value
+
+    def _commit(
+        self, plan: DecisionAdvancementPlan, step: str, products: tuple[str, ...], source: str
+    ) -> DecisionAdvancementStep:
+        value = DecisionAdvancementStep.create(
+            plan_hash=plan.content_hash, step=step, products=products, source_hash=source
+        )
+        self.index.commit(_DECISION_STAGES, _record_key(plan, step), value)
+        return value
+
+    def prepare(self, identity: str) -> DecisionAdvancementPlan:
+        """Reopen one exact sealed decision advancement program.
+
+        Args:
+            identity: Content identity in decision-programs.
+
+        Returns:
+            Validated DecisionAdvancementPlan from durable storage.
+        """
+        return self._load("decision-programs", identity, DecisionAdvancementPlan)
+
+    def _require(self, plan: DecisionAdvancementPlan, moved: str | None = None) -> None:
+        captured = self._step(plan, STAGES[2]) is not None
+        moved = moved or self._input(plan)
+        checkpoint = (
+            self.updates.store.load_decision_checkpoint(moved)
+            if captured
+            else self.updates._checkpoint(plan.package_id)
+        )
+        root = self.updates._checkpoint(plan.package_id, current=False)
+        if (
+            plan.workspace_manifest_hash != self._bound_fields()
+            or plan.catalog_hash != self.updates.application.resolver.strategy_catalog_hash
+            or (moved != checkpoint.content_hash and not self._waits(plan))
+            or checkpoint.history_hash != root.content_hash
+            or checkpoint.package != root.package
+            or checkpoint.model_authority_hashes != root.model_authority_hashes
+            or any(
+                b != self.scoring._binding(plan.package_id, b.component_id) for b in plan.bindings
+            )
+            or not is_current(_IMPLEMENTATION_ROLE, plan.implementation_hash, self.implementation())
+        ):
+            raise ValueError("research_update.binding_changed")
+
+    def _parent(self, plan: DecisionAdvancementPlan) -> PortfolioUpdatePublication | None:
+        if plan.parent_hash is None:
+            return None
+        return self.updates.store.content.load_model(
+            category="decision-updates",
+            content_hash=plan.parent_hash,
+            model=PortfolioUpdatePublication,
+            identity_field="content_hash",
+        )
+
+    def _fresh(self, plan: DecisionAdvancementPlan) -> None:
+        self._require(plan)
+        history = self.updates.history(plan.checkpoint_hash)
+        if (history[-1].content_hash if history else None) != plan.parent_hash:
+            raise ValueError("research_update.parent_advanced")
+
+    def plan(self, package_id: str, target: date | None = None) -> dict[str, object]:
+        """Prepare or reuse bounded QA advancement through the latest completed market session.
+
+        Args:
+            package_id: Installed strategy package with retained checkpoint.
+            target: Optional completed target session; defaults to the latest common completed
+                session.
+
+        Returns:
+            Plan/task reuse view, or OBSERVATIONS_PENDING when no executable change is due;
+            first, the membership a cancelled update left, restored (`restored_membership`),
+            its owner proved by its own plan (`_cycle_owner`) where its bind names none.
+
+        Raises:
+            ValueError: Target/session/epoch admission fails, required score authority is
+                unavailable, workspace transition is not prepared, or a bind's owner is unproved
+                (`workspace_maintenance.membership_owner_unproved`).
+        """
+        if (owner := self.data.transition_owner()) is not None:
+            # An unfinished update owns the workspace's membership transition: the Daily waits on
+            # it, asked first, so no package, book or input read refuses before naming it.
+            return {
+                "status": "REFUSED",
+                "failure_code": "research_update.workspace_transition_required",
+                "next_action": "RESOLVE_EXISTING_WORKSPACE_TRANSITION",
+                **owner_answer(owner),
+            }
+        restored = self.data.restored(self._cycle_owner)
+        source = _REQUEST_SOURCE.set([])
+        try:
+            with calendar_read_scope(), verified_array_read_scope():
+                return {**self._plan(package_id, target), **restored}
+        finally:
+            _REQUEST_SOURCE.reset(source)
+
+    def _source_now(self, *, recheck: bool = False) -> str:
+        """The workspace's score source: read whole once per plan request and carried in it,
+        rechecked by its revisions where a decision rests on it now (`recheck`), or read whole
+        for a caller outside a plan request."""
+        held = _REQUEST_SOURCE.get()
+        if held is None:
+            return workspace_input_status(self.session.workspace).source_identity
+        if not held:
+            held.append(workspace_input_status(self.session.workspace))
+        elif recheck:
+            held[0] = held[0].recheck()
+        return held[0].source_identity
+
+    def _plan(self, package_id: str, target: date | None) -> dict[str, object]:
+        checkpoint = self.updates._checkpoint(package_id)
+        now = self.clock()
+        latest = _latest_common_us_session(on_or_before=now.date(), observed_at=now)
+        reuse_completed = target is not None or latest == now.date()
+        target = target or latest
+        if target > latest:
+            raise ValueError("research_update.target_not_completed")
+        if target not in {p.formation_session for p in planned_local_qa_schedule(target, target)}:
+            raise ValueError("research_update.target_not_session")
+        # Exact results come first, then pending requests; both keep their original identity
+        # despite changed preparation timestamps or the branch they themselves published.
+        tasks = [
+            task
+            for task in reversed(self.session.task_control_registry.tasks())
+            if task.input.input_schema_id == SCHEMA
+            and task.lifecycle is not TaskLifecycle.CANCELLED
+        ]
+        # An undated request between sessions looks for work still due.
+        for task in tasks if reuse_completed else ():
+            if task.lifecycle is not TaskLifecycle.SUCCEEDED:
+                continue  # only a finished update has a result; `_in_flight` reads a stopped one
+            prior = self._plan_of(task, current=False)
+            if prior.package_id == package_id and prior.target == target:
+                if (
+                    not is_current(
+                        _IMPLEMENTATION_ROLE, prior.implementation_hash, self.implementation()
+                    )
+                    or prior.checkpoint_hash != checkpoint.content_hash
+                    or prior.workspace_manifest_hash != self._bound_fields()
+                ):
+                    continue
+                sealed = self._step(prior, STAGES[2])
+                if sealed is not None and sealed.source_hash != self._source_now():
+                    continue
+                if self.reusable(prior):
+                    return self._plan_body(prior, True)
+        owned = self._in_flight(tasks, package_id)
+        if owned is not None:
+            return owned
+        history = self.updates.store.decision_history(checkpoint.history_hash)
+        previous = history[-1] if history else None
+        book = checkpoint.initial_book if previous is None else previous.book
+        pending = None if previous is None else previous.pending_proposal
+        first = book.schedule.entry_session if pending is None else pending.schedule.entry_session
+        if previous is not None and target < previous.observed_through:
+            raise ValueError("research_update.target_before_publication")
+        settlement_end = max(
+            [checkpoint.epoch_end]
+            + ([] if pending is None else [pending.schedule.holding_end_session])
+            + (
+                []
+                if previous is None or previous.active_entry is None
+                else [previous.active_entry.entry.schedule.holding_end_session]
+            )
+        )
+        if target < checkpoint.epoch_start or target > settlement_end:
+            raise ValueError("research_update.model_epoch_unavailable")
+        decisions = tuple(
+            p.formation_session
+            for p in planned_local_qa_schedule(first, target)
+            if first <= p.formation_session <= min(target, checkpoint.epoch_end)
+        )
+        source_changed = previous is not None and (
+            self.updates._load_plan(previous.plan_hash).source_hash != self._source_now()
+        )
+        if not decisions and source_changed:
+            source_changed = (
+                self.updates.revision_impact(self.updates._market(checkpoint, target), previous)
+                is not None
+            )
+        if (
+            not decisions
+            and not source_changed
+            and (
+                previous is None
+                or not (
+                    (pending is not None and pending.schedule.entry_session <= target)
+                    or (
+                        previous.active_entry is not None
+                        and previous.active_entry.entry.schedule.holding_end_session <= target
+                    )
+                )
+            )
+        ):
+            return {
+                "status": "OBSERVATIONS_PENDING",
+                "task_id": None,
+                "next_action": "WAIT_FOR_NEXT_COMPLETED_SESSION",
+            }
+        bindings = (
+            (self.scoring._binding(package_id),)
+            if len(checkpoint.recipe.components) == 1
+            else tuple(
+                self.scoring._binding(package_id, c.component_id)
+                for c in checkpoint.recipe.components
+            )
+        )
+        requests: list[tuple[int, date]] = []
+        historical: list[str] = []
+        observation_checks: list[tuple[int, date, str, str]] = []
+        for index, binding in enumerate(bindings):
+            authority = self.scoring.authority_for_formation(
+                binding, min(target, checkpoint.epoch_end)
+            )
+            existing = self._historical_scores(
+                package_id, authority.authority.model_set.recipe_hash
+            )
+            needed = set(decisions)
+            if checkpoint.calibrates(index):
+                seed, _, _, _ = load_observations(
+                    self.calibration.store, self.calibration._binding(package_id).seed_hash
+                )
+                needed.update(
+                    p.formation_session
+                    for p in planned_local_qa_schedule(
+                        seed.formation_sessions[-1], min(target, checkpoint.epoch_end)
+                    )
+                    if seed.formation_sessions[-1]
+                    < p.formation_session
+                    <= min(target, checkpoint.epoch_end)
+                )
+            if any(
+                not (
+                    authority.authority.supports(d)
+                    or (
+                        isinstance(authority, AdmittedRenewingInference)
+                        and authority.authority.can_prepare(d)
+                    )
+                )
+                for d in needed
+            ):
+                raise ValueError("research_update.model_epoch_unavailable")
+            current_source = self._source_now()
+            for day in sorted(needed):
+                if day not in existing:
+                    requests.append((index, day))
+                elif day in decisions:
+                    observation_checks.append(
+                        (index, day, existing[day].observation_snapshot_hash, current_source)
+                    )
+            historical.extend(existing[d].snapshot_hash for d in sorted(existing) if d <= target)
+        observations = self.scoring.store.load_frozen_observation_snapshots(
+            digest for _, _, digest, _ in observation_checks
+        )
+        requests.extend(
+            (index, day)
+            for index, day, digest, current_source in observation_checks
+            if observations[digest].source_binding_hash != current_source
+        )
+        requests.sort(key=lambda item: (item[1], item[0]))
+        score_days = tuple(sorted({d for _, d in requests}))
+        # Seal this Task's own data plan.
+        state = self.data.plan(fresh=True)
+        if state["status"] != "PLANNED":
+            state.setdefault("next_requests", {"issues": {"operation": "DATA_ISSUES"}})
+            return {
+                **state,
+                "status": "REFUSED",
+                "failure_code": "research_update.workspace_transition_required",
+            }
+        # Read only the plan this call made, by its exact hash.
+        data_plan = self.data.prepare(str(state["plan_hash"]))
+        # A bounded target grants no later data; its candidate rechecks stay due.
+        request = data_plan.request.with_changes(
+            target_market_session=target,
+            **(
+                {"candidate_recheck": None, "candidate_data_recheck": None}
+                if target < data_plan.request.target_market_session
+                else {}
+            ),
+        )
+        data_plan = WorkspaceDataUpdatePlan.seal(
+            workspace_id=data_plan.workspace_id,
+            workspace_manifest_hash=data_plan.workspace_manifest_hash,
+            binding=data_plan.binding,
+            before=data_plan.before,
+            request=request,
+            valuation_grants=data_plan.valuation_grants,
+        )
+        implementation, score, calibration, decision = _advancement_identities()
+        plan = DecisionAdvancementPlan.create(
+            workspace_manifest_hash=self._bound_fields(),
+            catalog_hash=self.updates.application.resolver.strategy_catalog_hash,
+            package_id=package_id,
+            score_binding=bindings[0] if len(bindings) == 1 else None,
+            score_bindings=bindings if len(bindings) != 1 else (),
+            checkpoint_hash=checkpoint.content_hash,
+            parent_hash=None if previous is None else previous.content_hash,
+            target=target,
+            decision_sessions=decisions,
+            score_sessions=score_days,
+            score_requests=tuple(requests) if len(bindings) != 1 else (),
+            history_score_hashes=tuple(historical),
+            data_plan=data_plan,
+            implementation_hash=implementation,
+            score_implementation_hash=score,
+            calibration_implementation_hash=calibration,
+            decision_implementation_hash=decision,
+        )
+        self._save("decision-programs", plan)
+        return self._plan_body(plan, False)
+
+    def _in_flight(self, tasks: list[TaskRecord], package_id: str) -> dict[str, object] | None:
+        """The unfinished update that owns the package's plan, named by its Task; a later date
+        waits for it to end."""
+        for task in tasks:
+            if task.lifecycle in (
+                TaskLifecycle.QUEUED,
+                TaskLifecycle.RUNNING,
+                TaskLifecycle.RECOVERY_REQUIRED,
+                TaskLifecycle.DEFERRED,
+            ):
+                prior = self._plan_of(task, current=False)
+                if prior.package_id == package_id:
+                    if (
+                        self._stopped(task.input, matched=task) is None
+                        or self._own_move(prior, task) is None
+                    ):
+                        self._require(prior)
+                    owner = {"task_id": str(task.task_id), "lifecycle": task.lifecycle.value}
+                    return {**self._plan_body(prior, False), "in_flight": owner}
+        return None
+
+    def _plan_body(self, plan: DecisionAdvancementPlan, cached: bool) -> dict[str, object]:
+        checkpoint = self.updates.store.load_decision_checkpoint(plan.checkpoint_hash)
+        lifecycles = {}
+        for index, binding in enumerate(plan.bindings):
+            inference = self.scoring.authority_for_formation(
+                binding, min(plan.target, checkpoint.epoch_end)
+            )
+            if isinstance(inference, AdmittedRenewingInference):
+                jobs = (
+                    ()
+                    if cached
+                    else inference.authority.planned_refits(
+                        self.scoring.store,
+                        tuple(d for i, d in plan.requests if i == index),
+                        allow_preparation=True,
+                    )
+                )
+                lifecycles[inference.authority.component.component_id] = {
+                    "rules": inference.authority.lifecycle.model_dump(mode="json"),
+                    "fit_count": len(jobs),
+                    "jobs": [{"vintage": v, "seed": s} for v, s in jobs],
+                }
+        lifecycle = (
+            next(iter(lifecycles.values())) if len(plan.bindings) == 1 and lifecycles else None
+        )
+        held_inputs = self.data.historical_inputs_cover(plan.data_plan)
+        provider_work = self.data.network_work(plan.data_plan)
+        inputs_work = (
+            f"Use admitted Data/Feature through session {plan.target.isoformat()}; "
+            "no provider request. "
+            if held_inputs
+            else "Provider work: " + "; ".join(provider_work.values()) + ". "
+            if provider_work
+            else f"Complete local Feature/Panel through session {plan.target.isoformat()}; "
+            "no provider request. "
+        )
+        body: dict[str, object] = {
+            "status": "PLANNED",
+            "update_plan_hash": plan.content_hash,
+            "strategy_package_id": plan.package_id,
+            "target_session": plan.target.isoformat(),
+            "decision_sessions": [d.isoformat() for d in plan.decision_sessions],
+            "score_sessions": [d.isoformat() for d in plan.score_sessions],
+            "cached": cached,
+            "model_lifecycle": lifecycle,
+            "component_lifecycles": lifecycles,
+            "model_epoch_end": checkpoint.epoch_end.isoformat(),
+            "source_access": "NOT_REQUIRED_EXACT_REUSE"
+            if cached
+            else self.data.source_access(plan.data_plan),
+            "calibration": "CAUSAL_MATURED_HISTORY"
+            if any(checkpoint.calibrates(i) for i in range(len(checkpoint.recipe.components)))
+            else "NOT_CONSUMED_EW_COMPONENTS",
+            "continuation_basis": "AS_ISSUED",
+            "work": "Reopen verified artifacts; no source request, predictions or fits."
+            if cached
+            else inputs_work
+            + (
+                "Declared model renewal → scores → declared component sizing → book → report."
+                if lifecycles
+                else "Frozen scores → component sizing → book → report. Zero fits."
+            ),
+            "limitation": planned_claim(plan.target, plan.data_plan.before.data_through),
+            # The plan's way on: its run, which reuses an identical update already made or in
+            # flight.
+            "next_requests": {
+                "run": {"operation": "RESEARCH_UPDATE_RUN", "update_plan_hash": plan.content_hash}
+            },
+        }
+        return self._network_asked(body, needed=not (cached or held_inputs) and bool(provider_work))
+
+    def _network_asked(self, body: dict[str, object], *, needed: bool) -> dict[str, object]:
+        """A plan whose provider work needs a network the workspace does not admit: its network
+        read beside its run, and the person's coded question that opens it."""
+        asked = network_question(self.session.workspace, self.clock()) if needed else []
+        if not asked:
+            return body
+        ways = cast("dict[str, object]", body["next_requests"])
+        network = {"network": {"operation": "NETWORK_ACCESS"}}
+        return body | {"next_requests": ways | network, "person_questions": asked}
+
+    def _plan_of(self, task: TaskRecord, *, current: bool = True) -> DecisionAdvancementPlan:
+        if task.task_kind != ADVANCEMENT_TASK_KIND or task.input.input_schema_id != SCHEMA:
+            raise ValueError("research_update.task_kind_invalid")
+        plan = DecisionAdvancementPlan.model_validate(task.input.payload["plan"])
+        if (task.input, task.goal, task.plan) != task_contract(plan):
+            raise ValueError("research_update.task_contract_invalid")
+        if current:
+            try:
+                self._require(plan)
+            except ValueError as error:
+                if (refused := start_refusal(task, error)) is error:
+                    raise
+                raise refused from error
+        return cast(DecisionAdvancementPlan, plan)
+
+    def replan_request(self, task: TaskRecord) -> dict[str, object]:
+        """Replan the validated Task's original package and target without readmitting it.
+
+        Args:
+            task: Durable Task whose declaration supplies the next request.
+
+        Returns:
+            The filled research-update planning request.
+
+        Raises:
+            ValueError: The Task's kind, sealed plan or workflow does not validate.
+        """
+        plan = self._plan_of(task, current=False)
+        return {
+            "operation": "RESEARCH_UPDATE_PLAN",
+            "strategy_package_id": plan.package_id,
+            "observed_through": plan.target.isoformat(),
+        }
+
+    def admit(self, plan: DecisionAdvancementPlan) -> CommandAdmission:
+        """Admit exact planned advancement after verifying current source and plan freshness.
+
+        Args:
+            plan: Exact sealed prepared plan.
+
+        Returns:
+            Existing uncancelled matching task admission, a stopped one a rerun resumes reopened,
+            one whose stop still holds as it stands, or a newly admitted durable task.
+
+        Raises:
+            ValueError: Plan authority/freshness or captured workspace inputs changed before
+                admission.
+        """
+        self._require(plan)
+        envelope, goal, workflow = task_contract(plan)
+        registry = self.session.task_control_registry
+        duplicate = registry.duplicate_admission(input_envelope=envelope, plan=workflow)
+        confirmed = self._confirmed.pop(plan.content_hash, None)
+        if duplicate is not None and duplicate.record.lifecycle is not TaskLifecycle.DEFERRED:
+            active = duplicate.record
+            # The stopped Task `resuming` confirmed, at the version it confirmed: resumed as that
+            # Task's confirmed recovery. Any other stopped Task waits for its own recovery.
+            resumes = active.lifecycle is TaskLifecycle.RECOVERY_REQUIRED and confirmed == (
+                active.task_id,
+                active.record_hash,
+            )
+            return CommandAdmission(
+                active.task_id,
+                active.lifecycle.value,
+                joined=duplicate.duplicate_active and not resumes,
+                expected_task_hash=active.record_hash if resumes else None,
+            )
+        retained = (
+            duplicate.record
+            if duplicate is not None
+            else next(
+                (
+                    task
+                    for task in registry.tasks()
+                    if task.input == envelope
+                    and task.plan == workflow
+                    and task.lifecycle in (TaskLifecycle.BLOCKED, TaskLifecycle.SUCCEEDED)
+                ),
+                None,
+            )
+        )
+        if retained is not None:
+            # Its data stage's stop a rerun resumes reopens it, as the data update's own does.
+            found = retained
+            try:
+                retained = self.data.resume_stopped(retained, plan.data_plan)
+            except ValueError as error:
+                if str(error) != retained.failure_code:
+                    raise
+            return CommandAdmission.reopened(found, retained)
+        self._fresh(plan)
+        if (
+            read_workspace_inputs(self.session.workspace, plan.data_plan.binding)
+            != plan.data_plan.before
+        ):
+            raise ValueError("research_update.source_changed_before_admission")
+        admitted = registry.admit(
+            input_envelope=envelope, goal=goal, plan=workflow, observed_at=self.clock()
+        )
+        task = admitted.record
+        return CommandAdmission(
+            task.task_id, task.lifecycle.value, joined=admitted.duplicate_active
+        )
+
+    def resuming(self, identity: str) -> DecisionAdvancementPlan:
+        """The plan a run names, resuming its stopped Task on its own move's checkpoint once due.
+
+        Borrowed from compare-and-swap admitting the writer's own version bump: the checkpoint
+        its own data stage moved to (`_own_move`) is named in the ledger. Any other mover is
+        refused.
+        """
+        self._waiting.pop(identity, None)
+        self._confirmed.pop(identity, None)
+        plan = self.prepare(identity)
+        stopped = self._stopped(task_contract(plan)[0])
+        if stopped is None:
+            return plan
+        if moved := self._moves(plan):
+            # Each stopped resume revalidates the recorded move: no writer bound after its own.
+            last = self.data._registry().working_binds()[-1]
+            if (last.cycle_id, last.owner_task) != (moved[-1].cycle_id, moved[-1].owner_task):
+                raise ValueError("research_update.binding_changed")
+        if (record := self._own_move(plan, stopped)) is None:
+            return plan
+        retry = self.data.retry_after(plan.data_plan)
+        if stopped.lifecycle is TaskLifecycle.DEFERRED and retry and retry > self.clock():
+            self._waiting[plan.content_hash] = (stopped.task_id, stopped.record_hash, retry)
+        else:
+            self._record_move(plan, record)
+            self._confirmed[plan.content_hash] = (stopped.task_id, stopped.record_hash)
+        return plan
+
+    def _input(self, plan: DecisionAdvancementPlan) -> str:
+        """The checkpoint the plan's stages read: its own, or its last own move's successor."""
+        moved = self._moves(plan)
+        return moved[-1].to_checkpoint_hash if moved else plan.checkpoint_hash
+
+    def _moves(self, plan: DecisionAdvancementPlan) -> list[OwnMoveSuccessor]:
+        """The plan's recorded own moves in order. A resumed data stage binds again, and each
+        entry names one fact once, so a later move takes the plan's next place."""
+        moves: list[OwnMoveSuccessor] = []
+        while (move := self.index.open(_OWN_MOVES, _move_key(plan, len(moves)))) is not None:
+            moves.append(move)
+        return moves
+
+    def _record_move(self, plan: DecisionAdvancementPlan, move: OwnMoveSuccessor) -> None:
+        self.index.commit(_OWN_MOVES, _move_key(plan, len(self._moves(plan))), move)
+
+    def _waits(self, plan: DecisionAdvancementPlan) -> bool:
+        """Whether a run before the retry time meets its deferral (`admit`), its Task unchanged."""
+        held = self._waiting.get(plan.content_hash)
+        registry = self.session.task_control_registry
+        return bool(
+            held and self.clock() < held[2] and registry.task(held[0]).record_hash == held[1]
+        )
+
+    def _stopped(
+        self, envelope: TaskInputEnvelope, *, matched: TaskRecord | None = None
+    ) -> TaskRecord | None:
+        """The plan's stopped Task a rerun takes up as itself, if any: deferred, owed a recovery,
+        or blocked by a data stage stop its rerun resumes (a full-history audit confirmed)."""
+        tasks = (matched,) if matched is not None else self.session.task_control_registry.tasks()
+        stops = {TaskLifecycle.DEFERRED, TaskLifecycle.RECOVERY_REQUIRED}
+        return next(
+            (
+                t
+                for t in tasks
+                if t.input == envelope
+                and (
+                    t.lifecycle in stops
+                    or (t.lifecycle is TaskLifecycle.BLOCKED and self.data.resumes(t.failure_code))
+                )
+            ),
+            None,
+        )
+
+    def _cycle_owner(self, cycle_id: str) -> str | None:
+        """The update Task whose own plan derives a data cycle, for a bind recorded before binds
+        named their Task (0.2.3 and earlier): an unfinished or failed one first, else the last
+        cancelled; none when no update's plan derives it."""
+        found = []
+        for task in self.session.task_control_registry.tasks():
+            try:
+                plan = (
+                    self._plan_of(task, current=False).data_plan
+                    if task.task_kind == ADVANCEMENT_TASK_KIND
+                    else self.data._plan_of(task, require_current=False)
+                )
+            except (KeyError, ValueError):
+                continue
+            if self.data._cycle_id(plan) == cycle_id:
+                found.append(task)
+        held = [t for t in found if t.lifecycle is not TaskLifecycle.CANCELLED] or found
+        return str(held[-1].task_id) if held else None
+
+    def _own_move(
+        self,
+        plan: DecisionAdvancementPlan,
+        task: TaskRecord,
+        *,
+        completed: WorkspaceDataUpdateReceipt | None = None,
+    ) -> OwnMoveSuccessor | None:
+        """The checkpoint this Task's latest bind moved to, with all other bindings held: a direct
+        successor, or the plan's own again once its data stage excluded every name it added."""
+        # A plan whose checkpoint is captured, or already moved here, reads what it holds.
+        if self._step(plan, STAGES[2]):
+            return None
+        current = self.updates._checkpoint(plan.package_id)
+        returned = current.content_hash == plan.checkpoint_hash
+        if current.content_hash == self._input(plan) or not (
+            returned or current.previous_checkpoint_hash == plan.checkpoint_hash
+        ):
+            return None
+        binds, cycle = self.data._registry().working_binds(), self.data._cycle_id(plan.data_plan)
+        if (
+            not binds
+            or (binds[-1].cycle_id, binds[-1].owner_task) != (cycle, str(task.task_id))
+            or not (returned or current.source_hashes[-1] == binds[-1].manifest_revision)
+        ):
+            return None
+        if binds[-1].authority == "feature_input_gateway":
+            receipt = completed or self.data._receipt(plan.data_plan.content_hash)
+            if (
+                receipt is None
+                or receipt.plan_hash != plan.data_plan.content_hash
+                or receipt.cycle_id != cycle
+                or receipt.before != plan.data_plan.before
+                or receipt.after.manifest_revision != binds[-1].manifest_revision
+            ):
+                return None
+        elif binds[-1].authority not in {"candidate_preparation", "sector_partial_exclusion"}:
+            return None
+        self._require(plan, current.content_hash)
+        before = self.updates.store.load_decision_checkpoint(plan.checkpoint_hash)
+        added = set(current.ordered_listing_ids) - set(before.ordered_listing_ids)
+        return OwnMoveSuccessor.create(
+            plan_hash=plan.content_hash,
+            from_checkpoint_hash=plan.checkpoint_hash,
+            to_checkpoint_hash=current.content_hash,
+            reason=_COMPLETED_OWN_MOVE if completed is not None else RESUMED_OWN_MOVE,
+            cycle_id=cycle,
+            owner_task=str(task.task_id),
+            added_listing_ids=tuple(sorted(added)),
+        )
+
+    def resumed(self, task_id: UUID) -> dict[str, object]:
+        """A run answer's disclosure of the own move its update resumed on, in its words."""
+        task = self.session.task_control_registry.task(task_id)
+        if task.input.input_schema_id != SCHEMA:
+            return {}
+        moves = self._moves(self._plan_of(task, current=False))
+        if not moves or moves[-1].reason != RESUMED_OWN_MOVE:
+            return {}
+        last = moves[-1]
+        words = runtime_json("config/registries/messages.json")["entries"][last.reason]["words"]
+        return {"resumed_on_own_move": {**last.model_dump(mode="json"), "words": words}}
+
+    def execute(self, task_id: UUID, *, expected_task_hash: str | None = None) -> None:
+        """Execute one admitted advancement through retained session task ownership.
+
+        Args:
+            task_id: Exact task to reopen and validate.
+            expected_task_hash: Optional optimistic task identity required by execution.
+        """
+        task = self.session.task_control_registry.task(task_id)
+        # A queued Task's binding is checked at its start (`compatibility`), which ends it on a
+        # moved binding; checked here, the refusal would leave it queued with nothing to run.
+        # A stopped one a recovery starts takes up its own move first, as its run does.
+        plan = self._plan_of(task, current=False)
+        if task.lifecycle is not TaskLifecycle.QUEUED:
+            self._require(self.resuming(plan.content_hash))
+        # Its stages take the market snapshot it sealed once verified, and run as one request:
+        # each frozen observation block it decoded, proved or wrote is held in the request's
+        # verified values, which its source checks share, within that holder's bound, until
+        # this run returns. The previous publication's issued snapshot and raw basis, proved by
+        # the seal's bridge, are taken again at each book day and at the branch's publication.
+        with (
+            self.ledger.task_observation_reads(),
+            self.updates.store.task_observation_reads(keep=2),
+            verified_array_read_scope(),
+        ):
+            self.session.execute_admitted(task, self, self.clock, expected_task_hash)
+
+    def compatibility(self, task: TaskRecord) -> TaskExecutionCompatibility:
+        """Describe structural plan/schema, checkpoint and framework execution compatibility.
+
+        Args:
+            task: Exact admitted task retaining its sealed plan.
+
+        Returns:
+            Compatibility contract bound to checkpoint, workflow and session execution identity.
+        """
+        plan = self._plan_of(task)
+        return TaskExecutionCompatibility.create(
+            task_contract_hash=canonical_hash(schema_structure(DecisionAdvancementPlan)),
+            workflow_definition_hash=task.plan.workflow_definition_hash,
+            input_schema_id=SCHEMA,
+            domain_policy_hash=plan.checkpoint_hash,
+            framework_identity_hash=self.session.execution_identity(plan.implementation_hash),
+        )
+
+    @staticmethod
+    def _evidence(value: DecisionAdvancementStep) -> tuple[TaskEvidence, ...]:
+        return (
+            TaskEvidence(
+                evidence_kind="portfolio-public.decision-advancement",
+                content_hash=value.content_hash,
+                reference="playpen://advancement/decision-stages/" + value.content_hash,
+            ),
+        )
+
+    def _cancel(self, task: TaskRecord) -> None:
+        if (
+            self.session.task_control_registry.task(task.task_id).lifecycle
+            is TaskLifecycle.CANCEL_REQUESTED
+        ):
+            raise _Cancelled
+
+    @verified_model_read_scope()
+    def execute_stage(
+        self, *, task: TaskRecord, execution: TaskExecution, work_item: WorkItemDefinition
+    ) -> StageExecutionResult:
+        """Execute or reopen one exact advancement stage under verified lifecycle admission.
+
+        Args:
+            task: Exact admitted advancement task.
+            execution: Execution record supplied by task control.
+            work_item: Declared advancement stage.
+
+        Returns:
+            READY with exact durable products, CANCELLED on cancellation or BLOCKED with typed
+            refusal code.
+        """
+        plan, stage = self._plan_of(task), work_item.stage_id
+        if self._inputs is None or self._inputs[0] != execution.execution_id:
+            self._inputs = None  # carried only where the execution's lifetime can release it
+            release = partial(self._release_inputs, execution.execution_id)
+            if register_task_resource("carried_input_status", release, settle_on_success=release):
+                self._inputs = (execution.execution_id, carried_input_statuses())
+        carried = carrying_input_status(self._inputs[1]) if self._inputs else nullcontext()
+        try:
+            with verified_lifecycle_admissions(), carried:
+                self._cancel(task)
+                value = self._step(plan, stage)
+                if value is None:
+                    value = self._execute(plan, stage, task, execution)
+            return StageExecutionResult(StageDisposition.READY, evidence=self._evidence(value))
+        except _Cancelled:
+            return StageExecutionResult(StageDisposition.CANCELLED)
+        except _Deferred as deferred:
+            return deferred.result
+        except ValueError as error:
+            return StageExecutionResult(
+                StageDisposition.BLOCKED, failure_code=failure_code_from(error)
+            )
+
+    def _release_inputs(self, execution_id: UUID) -> None:
+        """End an execution's carried input statuses (`execute_stage`), as its lifetime ends."""
+        if self._inputs is not None and self._inputs[0] == execution_id:
+            self._inputs = None
+
+    def _execute(
+        self,
+        plan: DecisionAdvancementPlan,
+        stage: str,
+        task: TaskRecord,
+        execution: TaskExecution,
+    ) -> DecisionAdvancementStep:
+        if stage == STAGES[0]:
+            self._fresh(plan)
+            result = self.data.execute_step(plan.data_plan, DATA_STAGES[0], cancelled=lambda: False)
+            if result.disposition is not StageDisposition.READY:
+                raise ValueError(result.failure_code or "research_update.inputs_incomplete")
+            self.data.verify_step(plan.data_plan, DATA_STAGES[0], result.evidence)
+            return self._commit(plan, stage, (), plan.data_plan.content_hash)
+        if stage == STAGES[1]:
+            if self.data.historical_inputs_cover(plan.data_plan):
+                if (
+                    read_workspace_inputs(self.session.workspace, plan.data_plan.binding)
+                    != plan.data_plan.before
+                ):
+                    raise ValueError("research_update.source_changed_before_readback")
+                return self._commit(
+                    plan,
+                    stage,
+                    (plan.data_plan.before.content_hash,),
+                    score_source_identity(plan.data_plan.before),
+                )
+            registry = self.session.task_control_registry
+            for s in DATA_STAGES[1:]:
+                result = self.data.execute_step(
+                    plan.data_plan,
+                    s,
+                    decision_task=task.task_id,
+                    cancelled=lambda: (
+                        registry.task(task.task_id).lifecycle is TaskLifecycle.CANCEL_REQUESTED
+                    ),
+                )
+                if result.disposition is StageDisposition.CANCELLED:
+                    raise _Cancelled
+                if result.disposition is StageDisposition.DEFERRED:
+                    # The provider asked to wait: the update defers with the data stage's own
+                    # retry time, and its plan run again once due resumes it.
+                    raise _Deferred(result)
+                if result.disposition is not StageDisposition.READY:
+                    if result.failure_code == "workspace_data_update.source_access_not_admitted":
+                        raise ValueError(
+                            "research_update.input_source_access_not_admitted:"
+                            + plan.target.isoformat()
+                            + ","
+                            + ",".join(self.data.network_work(plan.data_plan))
+                        )
+                    raise ValueError(result.failure_code or "research_update.inputs_incomplete")
+                self.data.verify_step(plan.data_plan, s, result.evidence)
+            completed = self.data._receipt(plan.data_plan.content_hash)
+            if (
+                completed is not None
+                and (move := self._own_move(plan, task, completed=completed)) is not None
+            ):
+                self._record_move(plan, move)
+            return self._commit(
+                plan,
+                stage,
+                (str(result.evidence[0].content_hash),),
+                workspace_score_source_identity(self.session.workspace),
+            )
+        source = self._need(plan, STAGES[1]).source_hash
+        if stage == STAGES[2]:
+            self._fresh(plan)
+            # The stage's one whole read: every later check rechecks its recorded revisions.
+            carried = workspace_input_status(self.session.workspace)
+            if carried.source_identity != source:
+                raise ValueError("research_update.source_changed_before_seal")
+            checkpoint = self.updates._checkpoint(plan.package_id)
+            market = MarketDataRepository(self.session.workspace)
+            manifest = market.current_quality_filtered_research_manifest(
+                market_profile_id="us-current-index-research"
+            )
+            assert manifest is not None
+            covered = market.manifest_raw_range(manifest)
+            assert covered is not None
+            first_input = checkpoint.initial_book.schedule.formation_session
+            if any(checkpoint.calibrates(i) for i in range(len(checkpoint.recipe.components))):
+                seed, _, _, _ = load_observations(
+                    self.calibration.store, self.calibration._binding(plan.package_id).seed_hash
+                )
+                first_input = seed.formation_sessions[0]
+            calendar = tuple(
+                p.formation_session for p in planned_local_qa_schedule(covered[0], first_input)
+            )
+            if first_input not in calendar:
+                raise ValueError("research_update.calibration_seed_history_unavailable")
+            warm_start = calendar[max(0, calendar.index(first_input) - 20)]
+            # Tradability uses twenty prior sessions; models retain their captured history.
+            market_start = min(warm_start, checkpoint.initial_book.schedule.formation_session)
+            observed_at = self.clock()
+            with span("materialize", "market_snapshot"):
+                snapshot = read_local_qa_market_snapshot(
+                    store=market,
+                    start=market_start,
+                    through=plan.target,
+                    listing_ids=checkpoint.ordered_listing_ids,
+                    observed_at=observed_at,
+                    retained_listing_ids=checkpoint.ordered_listing_ids,
+                )
+            if not set(plan.decision_sessions) <= {v.session_date for v in snapshot.bars}:
+                raise ValueError("research_update.session_observations_missing")
+            previous = self._parent(plan)
+            # Verify the as-issued valuation bridge before prediction. Revised
+            # inputs still feed new research; old proposals consume their own seal.
+            with span("verify", "valuation_bridge"):
+                self.updates.verify_continued_market(snapshot, previous)
+            with span("write", "market_inputs"):
+                self._save("market-inputs", snapshot)
+            products = [snapshot.content_hash]
+            effective_authorities = {}
+            authorities = self.scoring.authorities(plan.bindings)
+            with span("read", "historical_scores"):
+                prior_scores = tuple(
+                    self.scoring.store.load_frozen_component_score(h)
+                    for h in plan.history_score_hashes
+                )
+            for index, current_authority in enumerate(authorities):
+                historical = [
+                    s
+                    for s in prior_scores
+                    if recipe_hashes_match(
+                        s.component_recipe_hash, current_authority.authority.model_set.recipe_hash
+                    )
+                ]
+                if not historical:
+                    continue
+                prior_score = max(historical, key=lambda s: s.formation_session)
+                effective_authorities[index] = prior_score.inference_authority_hash
+            pending = {
+                index: tuple(
+                    day
+                    for component, day in plan.requests
+                    if component == index
+                    and self._step(
+                        plan,
+                        "features_"
+                        + (f"{index}_" if plan.score_bindings else "")
+                        + day.isoformat(),
+                    )
+                    is None
+                )
+                for index in range(len(plan.bindings))
+            }
+            through = {
+                index: max(days)
+                for index, days in pending.items()
+                if days and plan.bindings[index].source_kind == "WORKSPACE_DATA_FEATURE"
+            }
+            remaining = set(through)
+            prepared_inputs: dict[int, PreparedWorkspaceComponentInputs | None] = {}
+            # Each slot read once, before the first preparation: its load takes this read, and
+            # its key counts the history's readers, so a history held for several components goes
+            # when the last of them finishes.
+            frontiers = {
+                index: self.scoring.history_frontier(plan.bindings[index]) for index in through
+            }
+            backings = StepBackings(
+                {index: None if read is None else read.key for index, read in frontiers.items()}
+            )
+            without_rebases: set[int] = set()
+            sealed: list[tuple[int, Any]] = []
+            checked = False  # a full source check after every source read of this stage
+            try:
+                for index, day in plan.requests:
+                    self._cancel(task)
+                    score_plan = self._score_plan(plan, day, source, index)
+                    self._save("score-programs", score_plan, "plan_hash")
+                    key = (
+                        "features_" + (f"{index}_" if plan.score_bindings else "") + day.isoformat()
+                    )
+                    held = self._step(plan, key)
+                    if held is None:
+                        binding = plan.bindings[index]
+                        if index in remaining:
+                            with span("materialize", "score_inputs"):
+                                component_capture = self.scoring.prepare_inputs(
+                                    binding,
+                                    through=through[index],
+                                    expected_source_hash=source,
+                                    captured_authority_hash=effective_authorities.get(index),
+                                    observed_at=observed_at,
+                                    decoded_backings=backings.decoded,
+                                    prepared_backings=backings.prepared,
+                                    inputs=carried,
+                                    history_frontier=frontiers.pop(index),
+                                )
+                            prepared_inputs[index] = component_capture
+                            if component_capture is not None and not component_capture.rebases:
+                                without_rebases.add(index)
+                            del component_capture
+                            remaining.remove(index)
+                            if not remaining:
+                                backings.clear()
+                        with span("features", "score_features"):
+                            result = self.scoring.execute_step(
+                                score_plan,
+                                SCORE_STAGES[1],
+                                lambda _: "",
+                                captured_authority_hash=effective_authorities.get(index),
+                                prepared_inputs=prepared_inputs.get(index),
+                            )
+                        if day == through.get(index):
+                            del prepared_inputs[index]
+                            backings.finished(index)
+                        evidence = (score_plan.plan_hash, str(result.evidence[0].content_hash))
+                        # The whole source, the Panel's files with it, before the receipt publishes.
+                        carried = carried.recheck()
+                        if carried.source_identity != source:
+                            raise ValueError("research_update.source_changed_during_seal")
+                        checked = True
+                        held = self._commit(plan, key, evidence, source)
+                    plans, preparations = carried_by(self._verified, execution, lambda: ({}, {}))
+                    with span("verify", "score_features"):
+                        self._verify_features(
+                            held,
+                            verified_feature_plans=plans,
+                            verified_feature_preparations=preparations,
+                        )
+                    feature_preparation = preparations[held.products[1]]
+                    effective_authorities[index] = feature_preparation.inference_authority_hash
+                    sealed.append((index, feature_preparation))
+                    products.append(held.content_hash)
+            finally:
+                backings.clear()
+                prepared_inputs.clear()
+            self._record_kept(task, plan, sealed, without_rebases)
+            if not checked and carried.recheck().source_identity != source:
+                raise ValueError("research_update.source_changed_during_seal")
+            return self._commit(plan, stage, tuple(products), source)
+        captured = self._need(plan, STAGES[2])
+        if stage == STAGES[3]:
+            products = []
+            for identity in captured.products[1:]:
+                self._cancel(task)
+                features = self._load("decision-stages", identity, DecisionAdvancementStep)
+                plans, preparations = carried_by(self._verified, execution, lambda: ({}, {}))
+                with span("verify", "score_features"):
+                    sp = self._verify_features(
+                        features,
+                        verified_feature_plans=plans,
+                        verified_feature_preparations=preparations,
+                    )
+                with span("predict", "scores"):
+                    result = self.scoring.execute_step(
+                        sp, SCORE_STAGES[2], {SCORE_STAGES[1]: features.products[1]}.__getitem__
+                    )
+                with span("verify", "scores"):
+                    self.scoring.verify_step(sp, SCORE_STAGES[2], result.evidence)
+                products.append(str(result.evidence[0].content_hash))
+            return self._commit(plan, stage, tuple(products), source)
+        market_snapshot = self._load("market-inputs", captured.products[0], LocalQAMarketSnapshot)
+        if stage == STAGES[4]:
+            market_rows: PreparedLocalQASnapshotRows | None = None
+            checkpoint = self.updates.store.load_decision_checkpoint(self._input(plan))
+            scores = {}
+            for h in (*plan.history_score_hashes, *self._need(plan, STAGES[3]).products):
+                value = self.scoring.store.load_frozen_component_score(h)
+                scores[value.component_recipe_hash, value.formation_session] = value
+            products = []
+            for day in plan.decision_sessions:
+                children = []
+                for index, recipe_hash in enumerate(checkpoint.model_recipe_hashes):
+                    self._cancel(task)
+                    calibrates = checkpoint.calibrates(index)
+                    score = scores[recipe_hash, day]
+                    key = (
+                        ("calibration_" if calibrates else "ew_")
+                        + (f"{index}_" if plan.score_bindings else "")
+                        + day.isoformat()
+                    )
+                    held = self._step(plan, key)
+                    if held is None and calibrates:
+                        if market_rows is None:
+                            with span("materialize", "calibration_rows"):
+                                # Taken as the ledger's identity-checked read gives it (the
+                                # Task's held snapshot), with no second JSON pass over it.
+                                market_rows = PreparedLocalQASnapshotRows.from_source(
+                                    self.ledger.load_decision_observation,
+                                    market_snapshot.content_hash,
+                                    artifact_root=self.session.workspace / "artifacts",
+                                    capacity=lambda size: require_storage_capacity(
+                                        self.session.workspace, additional_bytes=size
+                                    ),
+                                )
+                        cp = CalibrationPlan.create(
+                            workspace_manifest_hash=self._owner_fields(CALIBRATION_PLAN_FIELDS),
+                            binding=self.calibration._binding(plan.package_id),
+                            score_snapshot_hash=score.snapshot_hash,
+                            history_score_hashes=tuple(
+                                v.snapshot_hash
+                                for (r, d), v in sorted(scores.items())
+                                if r == recipe_hash and d <= day
+                            ),
+                            source_hash=source,
+                            implementation_hash=plan.calibration_implementation_hash,
+                        )
+                        self._save("calibration-programs", cp, "plan_hash")
+                        with (
+                            self.session.mutation_gate.hold(),
+                            span("compute", "calibration_observations"),
+                        ):
+                            obs = self.calibration.execute_step(
+                                cp, CALIBRATION_STAGES[1], lambda _: "", captured=market_rows
+                            )
+                        obs_hash = str(obs.evidence[0].content_hash)
+                        with span("compute", "calibration"):
+                            result = self.calibration.execute_step(
+                                cp,
+                                CALIBRATION_STAGES[2],
+                                {CALIBRATION_STAGES[1]: obs_hash}.__getitem__,
+                            )
+                        held = self._commit(
+                            plan,
+                            key,
+                            (cp.plan_hash, obs_hash, str(result.evidence[0].content_hash)),
+                            source,
+                        )
+                    elif held is None:
+                        with span("compute", "ew_input"):
+                            value = self._ew_input(checkpoint, score, market_snapshot, source)
+                        self.calibration.store.publish(
+                            category="prepared-component-inputs",
+                            value=value,
+                            identity_field="content_hash",
+                        )
+                        held = self._commit(
+                            plan,
+                            key,
+                            (
+                                score.snapshot_hash,
+                                value.content_hash,
+                                market_snapshot.content_hash,
+                                checkpoint.content_hash,
+                            ),
+                            source,
+                        )
+                    with span("verify", "component_input"):
+                        self._verify_input(held)
+                    children.append(held.content_hash)
+                if checkpoint.selected_book is not None:
+                    original = self._load("decision-stages", children[0], DecisionAdvancementStep)
+                    base = self._verify_input(original)
+                    if self.selected_sizing is None or not isinstance(
+                        base, PreparedPortfolioComponentInput
+                    ):
+                        raise ValueError("research_update.selected_input_invalid")
+                    key = "selected_input_" + day.isoformat()
+                    step = self._step(plan, key)
+                    if step is None:
+                        selected = self.selected_sizing.prepare(
+                            checkpoint, base, check_cancelled=lambda: self._cancel(task)
+                        )
+                        self.calibration.store.publish(
+                            category="prepared-component-inputs",
+                            value=selected,
+                            identity_field="content_hash",
+                        )
+                        step = self._commit(
+                            plan,
+                            key,
+                            (original.content_hash, selected.content_hash, checkpoint.content_hash),
+                            source,
+                        )
+                    products.append(step.content_hash)
+                elif len(children) == 1:
+                    products.append(children[0])
+                else:
+                    parts = tuple(
+                        self._verify_input(
+                            self._load("decision-stages", h, DecisionAdvancementStep)
+                        )
+                        for h in children
+                    )
+                    if any(not isinstance(part, PreparedPortfolioComponentInput) for part in parts):
+                        raise ValueError("research_update.nested_book_input_invalid")
+                    value = PreparedPortfolioBookInput.create(
+                        component_ids=checkpoint.package.component_ids, components=parts
+                    )
+                    self.calibration.store.publish(
+                        category="prepared-book-inputs", value=value, identity_field="content_hash"
+                    )
+                    step = self._commit(
+                        plan,
+                        "book_input_" + day.isoformat(),
+                        (*children, value.content_hash),
+                        source,
+                    )
+                    products.append(step.content_hash)
+            return self._commit(plan, stage, tuple(products), source)
+        if stage == STAGES[5]:
+            checkpoint = self.updates.store.load_decision_checkpoint(self._input(plan))
+            previous = self._parent(plan)
+            history = self.updates.history(plan.checkpoint_hash)
+            products = []
+            inputs = [
+                self._verify_input(self._load("decision-stages", h, DecisionAdvancementStep))
+                for h in self._need(plan, STAGES[4]).products
+            ]
+            days = list(plan.decision_sessions)
+            if not days or days[-1] < plan.target:
+                days.append(plan.target)
+            by_day = {v.formation_session: v for v in inputs}
+            for day in days:
+                self._cancel(task)
+                key = "book_" + day.isoformat()
+                held = self._step(plan, key)
+                if held is None:
+                    candidate_key = canonical_hash([plan.content_hash, day])
+                    orphan = self.index.open(_DECISION_CANDIDATES, candidate_key)
+                    if orphan is not None:
+                        held = self._commit(plan, key, (orphan.content_hash,), source)
+                if held is None:
+                    raw = local_qa_prefix(
+                        market_snapshot,
+                        through=day,
+                        start=checkpoint.initial_book.schedule.formation_session,
+                    )
+                    self.updates.store.publish_decision_observations(raw)
+                    prefix = self.updates.continued_market(raw, previous)
+                    self.updates.store.publish_decision_observations(prefix)
+                    prepared = by_day.get(day)
+                    dp = PortfolioUpdatePlan.create(
+                        strategy_package_id=plan.package_id,
+                        workspace_manifest_hash=self._owner_fields(DECISION_PLAN_FIELDS),
+                        catalog_hash=plan.catalog_hash,
+                        checkpoint_hash=checkpoint.content_hash,
+                        parent_hash=None if previous is None else previous.content_hash,
+                        prepared_input_hash=None if prepared is None else prepared.content_hash,
+                        requested_input_hash=None if prepared is None else prepared.content_hash,
+                        observed_through=day,
+                        source_hash=source,
+                        market_hash=prefix.content_hash,
+                        raw_market_hash=raw.content_hash if raw != prefix else None,
+                        prior_market_hash=None
+                        if previous is None
+                        else previous.source_snapshot_hash,
+                        prior_raw_market_hash=None
+                        if previous is None
+                        else self.updates.raw_basis(previous).content_hash,
+                        implementation_hash=plan.decision_implementation_hash,
+                    )
+                    self.updates.store.content.publish_model(
+                        category="decision-plans", value=dp, identity_field="plan_hash"
+                    )
+                    with span("compute", "advance_state"):
+                        value = advance_decision_state(
+                            checkpoint=checkpoint,
+                            previous=previous,
+                            prepared=prepared,
+                            observed=prefix,
+                            plan_hash=dp.plan_hash,
+                            published_at=self.clock(),
+                            previous_checkpoint=self.updates.prior_checkpoint(previous, checkpoint),
+                            open_selected_book=(
+                                self.selected_sizing.open_book if self.selected_sizing else None
+                            ),
+                            revised_source_hash=raw.content_hash if raw != prefix else None,
+                            source_revision=self.updates.revision_impact(
+                                raw, previous, continued=prefix
+                            ),
+                        )
+                    with span("write", "decision_html"):
+                        html, _ = self.updates.store.publish_html(
+                            render_decision_update(checkpoint, (value,))
+                        )
+                    value = PortfolioUpdatePublication.create(
+                        **{
+                            **{
+                                k: getattr(value, k)
+                                for k in type(value).model_fields
+                                if k != "content_hash"
+                            },
+                            "html_hash": html,
+                        }
+                    )
+                    # Timestamped value is committed under the request before it
+                    # becomes reachable from the public Portfolio parent.
+                    self.index.commit(_DECISION_CANDIDATES, candidate_key, value)
+                    held = self._commit(plan, key, (value.content_hash,), source)
+                value = self._load(
+                    "decision-candidates", held.products[0], PortfolioUpdatePublication
+                )
+                if value.parent_hash != (None if previous is None else previous.content_hash):
+                    raise ValueError("research_update.branch_parent_invalid")
+                previous = value
+                history = (*history, value)
+                products.append(value.content_hash)
+            return self._commit(plan, stage, tuple(products), source)
+        if stage == STAGES[6]:
+            branch = self._branch(plan)
+            # Tail links are unreachable until the original parent's first link
+            # commits; interruption cannot expose half of the catch-up branch.
+            for value in reversed(branch):
+                self.updates.store.publish_decision_update(value)
+            record_forward_days(opened_log(), branch)
+            from alphalattice.control.product_host.composition.rolling_portfolio_report import (
+                publish_rolling_report_heads,
+            )
+
+            checkpoint = self.updates.store.load_decision_checkpoint(self._input(plan))
+            with span("write", "rolling_report"):
+                publish_rolling_report_heads(
+                    application=self.updates.application,
+                    checkpoint=checkpoint,
+                    publications=self.updates.history(plan.checkpoint_hash),
+                )
+            return self._commit(plan, stage, tuple(v.content_hash for v in branch), source)
+        raise ValueError("research_update.stage_unknown")
+
+    def _bound_fields(self) -> str:
+        """The manifest fields this update's plan binds (`PLAN_FIELDS`), as it seals them and as
+        `_require` and a reuse compare them."""
+        return self._owner_fields(PLAN_FIELDS)
+
+    def _owner_fields(self, fields: tuple[str, ...]) -> str:
+        """The manifest fields a stage's owner binds, as that owner binds them.
+
+        Each owner seals its plan with the fields it reads (OW10), not the whole manifest; the
+        update verified its own fields, which hold every stage owner's, against its plan before
+        the stage (`_require`), so these are the planned fields.
+        """
+        return manifest_fields_hash(self.updates.manifest, fields)
+
+    def _score_plan(
+        self, plan: DecisionAdvancementPlan, day: date, source: str, binding_index: int = 0
+    ) -> StrategyScorePlan:
+        return StrategyScorePlan.create(
+            workspace_id=self.updates.manifest.workspace_id,
+            workspace_manifest_hash=self._owner_fields(SCORE_PLAN_FIELDS),
+            binding=plan.bindings[binding_index],
+            formation_session=day,
+            source_identity_hash=source,
+            implementation_hash=plan.score_implementation_hash,
+        )
+
+    def _verify_features(
+        self,
+        step: DecisionAdvancementStep,
+        *,
+        verified_feature_plans: dict[tuple[str, str, tuple[str, ...]], StrategyScorePlan]
+        | None = None,
+        verified_feature_preparations: dict[str, FrozenFeaturePreparation] | None = None,
+    ) -> StrategyScorePlan:
+        return self._verify_feature_group(
+            (step,),
+            verified_feature_plans=verified_feature_plans,
+            verified_feature_preparations=verified_feature_preparations,
+        )[0]
+
+    def _verify_feature_group(
+        self,
+        steps: tuple[DecisionAdvancementStep, ...],
+        *,
+        verified_feature_plans: dict[tuple[str, str, tuple[str, ...]], StrategyScorePlan] | None,
+        verified_feature_preparations: dict[str, FrozenFeaturePreparation] | None,
+    ) -> tuple[StrategyScorePlan, ...]:
+        opened = verified_feature_plans if verified_feature_plans is not None else {}
+        keys = tuple((step.plan_hash, step.content_hash, step.products) for step in steps)
+        missing = {}
+        requests = []
+        for key, step in zip(keys, steps, strict=True):
+            if key in opened or key in missing:
+                continue
+            plan = self._load("score-programs", step.products[0], StrategyScorePlan, "plan_hash")
+            missing[key] = plan
+            requests.append((plan, self.scoring._evidence(SCORE_STAGES[1], step.products[1])))
+        preparations = self.scoring.verify_feature_steps(tuple(requests))
+        if verified_feature_preparations is not None:
+            verified_feature_preparations.update((p.preparation_hash, p) for p in preparations)
+        opened.update(missing)
+        return tuple(opened[key] for key in keys)
+
+    def _ew_input(
+        self,
+        checkpoint: PortfolioDecisionCheckpoint,
+        score: FrozenComponentScoreSnapshot,
+        snapshot: LocalQAMarketSnapshot,
+        source_hash: str,
+    ) -> PreparedPortfolioComponentInput:
+        matching = [
+            index
+            for index, value in enumerate(checkpoint.model_recipe_hashes)
+            if recipe_hashes_match(score.component_recipe_hash, value)
+        ]
+        if len(matching) != 1 or score.strategy_package_hash != checkpoint.package.package_hash:
+            raise ValueError("research_update.score_component_invalid")
+        component = checkpoint.recipe.components[matching[0]]
+        if checkpoint.calibrates(matching[0]):
+            raise ValueError("research_update.calibration_required")
+        day = score.formation_session
+        history = tuple(
+            p.formation_session for p in snapshot.schedule if p.formation_session <= day
+        )[-20:]
+        bars = {
+            (bar.session_date, bar.listing_id): bar
+            for bar in snapshot.bars
+            if bar.session_date <= day
+        }
+        eligible: BoolArray = np.asarray(
+            [
+                decision_eligible_at_close(
+                    listing_id=name, formation_session=day, history=history, bars=bars
+                )
+                for name in score.ordered_listing_ids
+            ],
+            dtype=np.bool_,
+        )
+        return compile_ew_component_input(
+            request_hash=canonical_hash(
+                [source_hash, score.snapshot_hash, checkpoint.content_hash]
+            ),
+            score=score,
+            current_eligible=eligible,
+            outsider_sentinel=component.outsider_sentinel,
+        )
+
+    def _verify_input(
+        self, step: DecisionAdvancementStep
+    ) -> PreparedPortfolioComponentInput | PreparedPortfolioBookInput:
+        if step.step.startswith("selected_input_"):
+            original, input_hash, checkpoint_hash = step.products
+            base = self._verify_input(
+                self._load("decision-stages", original, DecisionAdvancementStep)
+            )
+            value = self.calibration.store.load(
+                category="prepared-component-inputs",
+                content_hash=input_hash,
+                model=PreparedPortfolioComponentInput,
+                identity_field="content_hash",
+            )
+            checkpoint = self.updates.store.load_decision_checkpoint(checkpoint_hash)
+            sizing, selected = value.forward_sizing, checkpoint.selected_book
+            if (
+                not isinstance(base, PreparedPortfolioComponentInput)
+                or sizing is None
+                or selected is None
+                or (
+                    sizing.risk is not None
+                    and sizing.risk.historical_surface_hash != selected.risk_surface_hash
+                )
+                or value != base.with_forward_sizing(sizing)
+            ):
+                raise ValueError("research_update.selected_input_evidence_invalid")
+            return value
+        if step.step.startswith("ew_"):
+            if len(step.products) != 4:
+                raise ValueError("research_update.ew_evidence_invalid")
+            score = self.scoring.store.load_frozen_component_score(step.products[0])
+            value = self.calibration.store.load(
+                category="prepared-component-inputs",
+                content_hash=step.products[1],
+                model=PreparedPortfolioComponentInput,
+                identity_field="content_hash",
+            )
+            snapshot = self._load("market-inputs", step.products[2], LocalQAMarketSnapshot)
+            checkpoint = self.updates.store.load_decision_checkpoint(step.products[3])
+            if value != self._ew_input(checkpoint, score, snapshot, step.source_hash):
+                raise ValueError("research_update.ew_evidence_invalid")
+            return value
+        if step.step.startswith("book_input_"):
+            value = self.calibration.store.load(
+                category="prepared-book-inputs",
+                content_hash=step.products[-1],
+                model=PreparedPortfolioBookInput,
+                identity_field="content_hash",
+            )
+            parts = tuple(
+                self._verify_input(self._load("decision-stages", h, DecisionAdvancementStep))
+                for h in step.products[:-1]
+            )
+            if value.components != parts:
+                raise ValueError("research_update.book_input_evidence_invalid")
+            return value
+        plan = self._load("calibration-programs", step.products[0], CalibrationPlan, "plan_hash")
+        observation, _, _, _ = load_observations(self.calibration.store, step.products[1])
+        if (
+            observation.source_hashes[:2] != (plan.binding.seed_hash, plan.source_hash)
+            or observation.score_snapshot_hashes != plan.history_score_hashes
+        ):
+            raise ValueError("research_update.calibration_evidence_invalid")
+        return self.calibration.read_input(plan, step.products[1], step.products[2])
+
+    def _legacy_daily_publication(self, task: TaskRecord) -> ScoreStagePublication | None:
+        if task.task_kind != ADVANCEMENT_TASK_KIND or task.input.input_schema_id != SCHEMA:
+            return None
+        stages = self.session.task_control_registry.work_items(task.task_id)
+        if not any(
+            stage.stage_id == STAGES[3] and stage.lifecycle is WorkItemLifecycle.VERIFIED
+            for stage in stages
+        ):
+            return None
+        plan = self._plan_of(task, current=False)
+        step = self._need(plan, STAGES[3])
+        return ScoreStagePublication(task.task_id, STAGES[3], step.content_hash, step.products)
+
+    def _completed_scores(
+        self,
+        publications: tuple[tuple[TaskRecord, tuple[str, ...]], ...],
+        opened: Mapping[str, FrozenComponentScoreSnapshot],
+    ) -> tuple[FrozenComponentScoreSnapshot, ...]:
+        """Verify the matched Daily receipts and keep one proof per planning request."""
+        key = (
+            "daily-completed-scores",
+            str(self.scoring.store.root),
+            tuple((task.task_id, identities) for task, identities in publications),
+        )
+
+        def read() -> tuple[FrozenComponentScoreSnapshot, ...]:
+            completed: list[
+                tuple[DecisionAdvancementPlan, tuple[FrozenComponentScoreSnapshot, ...]]
+            ] = []
+            with span("verify", "completed_scores"):
+                for task, identities in publications:
+                    plan = self._plan_of(task, current=False)
+                    self._verify_task_evidence(task, plan)
+                    if not set(identities) <= set(self._need(plan, STAGES[3]).products):
+                        raise ValueError("research_update.task_evidence_invalid")
+                    scores = tuple(
+                        opened.get(digest) or self.scoring.store.load_frozen_component_score(digest)
+                        for digest in identities
+                    )
+                    completed.append((plan, scores))
+                # Re-prove the latest chain. Each older score keeps its own seal.
+                for index in latest_per_recipe(tuple(scores for _plan, scores in completed)):
+                    plan, scores = completed[index]
+                    self._verify_products(
+                        plan, STAGES[3], opened_scores={v.snapshot_hash: v for v in scores}
+                    )
+            return tuple(score for _plan, scores in completed for score in scores)
+
+        def retained_bytes(value: object) -> int:
+            size = getsizeof(value)
+            if isinstance(value, FrozenComponentScoreSnapshot):
+                fields = vars(value)
+                return size + getsizeof(fields) + sum(map(retained_bytes, fields.values()))
+            if isinstance(value, tuple):
+                return size + sum(map(retained_bytes, value))
+            return size
+
+        return verified_request_value(
+            key, read, nbytes=lambda scores: retained_bytes((key, scores)), _request_only=True
+        )
+
+    def _completed_input(
+        self, content_hash: str
+    ) -> tuple[str, PreparedPortfolioComponentInput | PreparedPortfolioBookInput] | None:
+        for task in self.session.task_control_registry.tasks():
+            if task.input.input_schema_id == SCHEMA and task.lifecycle is TaskLifecycle.SUCCEEDED:
+                plan = self._plan_of(task, current=False)
+                for h in self._need(plan, STAGES[4]).products:
+                    step = self._load("decision-stages", h, DecisionAdvancementStep)
+                    value = self._verify_input(step)
+                    if value.content_hash == content_hash:
+                        self._verify_task_evidence(task, plan)
+                        return step.source_hash, value
+        return None
+
+    def _historical_scores(
+        self, package_id: str, component_recipe_hash: str
+    ) -> dict[date, FrozenComponentScoreSnapshot]:
+        package_hash = self.scoring.packages[package_id].package_hash
+        return {
+            v.formation_session: v
+            for v in select_calibration_scores(
+                self.scoring.published_scores(package_hash, (component_recipe_hash,)),
+                package_hash=package_hash,
+                component_recipe_hash=component_recipe_hash,
+                issued=self.updates.issued_score_hashes(package_id, component_recipe_hash),
+            )
+        }
+
+    def _branch(self, plan: DecisionAdvancementPlan) -> tuple[PortfolioUpdatePublication, ...]:
+        branch = tuple(
+            self._load("decision-candidates", h, PortfolioUpdatePublication)
+            for h in self._need(plan, STAGES[5]).products
+        )
+        parent = plan.parent_hash
+        prior = self._parent(plan)
+        checkpoint = self.updates.store.load_decision_checkpoint(self._input(plan))
+        with self.updates.store.comparison_reads() as read:
+            for value in branch:
+                if (
+                    value.parent_hash != parent
+                    or value.checkpoint_hash != checkpoint.history_hash
+                    or value.html_hash is None
+                ):
+                    raise ValueError("research_update.branch_binding_invalid")
+                dp = self.updates._load_plan(value.plan_hash)
+                if (
+                    dp.parent_hash != value.parent_hash
+                    or dp.checkpoint_hash != checkpoint.content_hash
+                    or dp.market_hash != value.source_snapshot_hash
+                    or (
+                        dp.raw_market_hash is not None
+                        and dp.prior_market_hash
+                        != (None if prior is None else prior.source_snapshot_hash)
+                    )
+                    or (
+                        dp.prior_raw_market_hash is not None
+                        and (
+                            prior is None
+                            or dp.prior_raw_market_hash
+                            != self.updates.raw_basis(prior, read=read).content_hash
+                        )
+                    )
+                ):
+                    raise ValueError("research_update.branch_source_lineage_invalid")
+                self.updates._observed(dp, read=read)
+                self.updates.store.load_html(value.html_hash)
+                parent = value.content_hash
+                prior = value
+        if not branch or branch[-1].observed_through != plan.target:
+            raise ValueError("research_update.branch_incomplete")
+        return branch
+
+    def _verify_products(
+        self,
+        plan: DecisionAdvancementPlan,
+        stage: str,
+        *,
+        verified_branch: tuple[PortfolioUpdatePublication, ...] | None = None,
+        opened_scores: Mapping[str, FrozenComponentScoreSnapshot] | None = None,
+        verified_feature_plans: dict[tuple[str, str, tuple[str, ...]], StrategyScorePlan]
+        | None = None,
+        verified_feature_preparations: dict[str, FrozenFeaturePreparation] | None = None,
+    ) -> tuple[PortfolioUpdatePublication, ...] | None:
+        step = self._need(plan, stage)
+        if stage == STAGES[0]:
+            if step.products or step.source_hash != plan.data_plan.content_hash:
+                raise ValueError("research_update.request_evidence_invalid")
+        elif stage == STAGES[1]:
+            if step.products == (plan.data_plan.before.content_hash,):
+                if not self.data.historical_inputs_cover(
+                    plan.data_plan
+                ) or step.source_hash != score_source_identity(plan.data_plan.before):
+                    raise ValueError("research_update.input_readback_evidence_invalid")
+                return None
+            evidence = (
+                TaskEvidence(
+                    evidence_kind="workspace_data_update.stage",
+                    reference=f"playpen://workspace-data-update/{DATA_STAGES[-1]}/{step.products[0]}",
+                    content_hash=step.products[0],
+                ),
+            )
+            self.data.verify_step(plan.data_plan, DATA_STAGES[-1], evidence, require_current=False)
+        elif stage == STAGES[2]:
+            snapshot = self._load("market-inputs", step.products[0], LocalQAMarketSnapshot)
+            if snapshot.through != plan.target or len(step.products) != len(plan.requests) + 1:
+                raise ValueError("research_update.input_axis_invalid")
+            feature_steps = tuple(
+                self._load("decision-stages", h, DecisionAdvancementStep) for h in step.products[1:]
+            )
+            score_plans = self._verify_feature_group(
+                feature_steps,
+                verified_feature_plans=verified_feature_plans,
+                verified_feature_preparations=verified_feature_preparations,
+            )
+            for (index, day), v, sp in zip(plan.requests, feature_steps, score_plans, strict=True):
+                if (
+                    sp != self._score_plan(plan, day, step.source_hash, index)
+                    or v.plan_hash != plan.content_hash
+                ):
+                    raise ValueError("research_update.features_binding_invalid")
+        elif stage == STAGES[3]:
+            product_pairs = tuple(
+                zip(step.products, self._need(plan, STAGES[2]).products[1:], strict=True)
+            )
+            if opened_scores is not None:
+                product_pairs = tuple(pair for pair in product_pairs if pair[0] in opened_scores)
+            feature_steps = tuple(
+                self._load("decision-stages", feature_hash, DecisionAdvancementStep)
+                for _, feature_hash in product_pairs
+            )
+            preparations = (
+                verified_feature_preparations if verified_feature_preparations is not None else {}
+            )
+            score_plans = self._verify_feature_group(
+                feature_steps,
+                verified_feature_plans=verified_feature_plans,
+                verified_feature_preparations=preparations,
+            )
+            for (h, _), v, sp in zip(product_pairs, feature_steps, score_plans, strict=True):
+                score = self.scoring.verify_score_step(
+                    sp,
+                    SCORE_STAGES[2],
+                    self.scoring._evidence(SCORE_STAGES[2], h),
+                    opened=None if opened_scores is None else opened_scores[h],
+                )
+                preparation = preparations.get(v.products[1])
+                if preparation is None:
+                    preparation, _ = self.scoring.store.load_frozen_feature_preparation(
+                        v.products[1]
+                    )
+                if (
+                    score.observation_snapshot_hash != preparation.observation_snapshot_hash
+                    or score.feature_values_hashes != preparation.feature_values_hashes
+                ):
+                    raise ValueError("research_update.score_input_mismatch")
+        elif stage == STAGES[4]:
+            for day, h in zip(plan.decision_sessions, step.products, strict=True):
+                v = self._load("decision-stages", h, DecisionAdvancementStep)
+                value = self._verify_input(v)
+                if v.plan_hash != plan.content_hash or value.formation_session != day:
+                    raise ValueError("research_update.input_binding_invalid")
+        elif stage in STAGES[5:]:
+            branch = verified_branch if verified_branch is not None else self._branch(plan)
+            if stage == STAGES[6]:
+                if step.products != tuple(v.content_hash for v in branch):
+                    raise ValueError("research_update.publication_evidence_invalid")
+                for value in branch:
+                    if (
+                        self.updates.store.decision_successor(
+                            value.checkpoint_hash, value.parent_hash
+                        )
+                        != value
+                    ):
+                        raise ValueError("research_update.publication_missing")
+            elif stage == STAGES[5]:
+                return branch
+        else:
+            raise ValueError("research_update.stage_unknown")
+        return None
+
+    @verified_model_read_scope()
+    def _record_kept(
+        self,
+        task: TaskRecord,
+        plan: DecisionAdvancementPlan,
+        sealed: Sequence[tuple[int, Any]],
+        without_rebases: set[int],
+    ) -> None:
+        """Record on the update's Goal the observations its snapshots kept as stored, by the rule.
+
+        Only a workspace snapshot whose inputs carried a rebase, or that an earlier run sealed,
+        is read: an ordinary day reads nothing more.
+        """
+        rebased = [
+            preparation
+            for index, preparation in sealed
+            if plan.bindings[index].source_kind == "WORKSPACE_DATA_FEATURE"
+            and index not in without_rebases
+        ]
+        decide = self.data.data_rule(task.task_id) if rebased and self.data.data_rule else None
+        if decide is None:
+            return
+        for preparation in rebased:
+            decide.retained(
+                self.scoring.store.load_frozen_observation_snapshot(
+                    preparation.observation_snapshot_hash
+                )
+            )
+
+    def verify_stage(
+        self,
+        *,
+        task: TaskRecord,
+        execution: TaskExecution,
+        work_item: WorkItemDefinition,
+        evidence: tuple[TaskEvidence, ...],
+    ) -> tuple[TaskEvidence, ...]:
+        """Verify durable stage products and require exact task evidence equality.
+
+        Args:
+            task: Exact admitted advancement task.
+            execution: Execution record supplied by task control.
+            work_item: Declared advancement stage.
+            evidence: Proposed durable stage evidence.
+
+        Returns:
+            Original evidence after product verification.
+
+        Raises:
+            ValueError: Reopened products or exact declared evidence differ.
+        """
+        plan = self._plan_of(task)
+        plans, preparations = carried_by(self._verified, execution, lambda: ({}, {}))
+        with verified_lifecycle_admissions():
+            self._verify_products(
+                plan,
+                work_item.stage_id,
+                verified_feature_plans=plans,
+                verified_feature_preparations=preparations,
+            )
+        step = self._need(plan, work_item.stage_id)
+        if evidence != self._evidence(step):
+            raise ValueError("research_update.task_evidence_invalid")
+        if work_item.stage_id == "update_inputs":
+            from ..maintenance.daily_health import (  # lazy: after verifying Daily inputs
+                record_daily_health,
+            )
+
+            record_daily_health(self.session.task_control_registry, task, plan.target, self.clock())
+        if work_item.stage_id == STAGES[3]:  # the last stage that reads a Feature step
+            self.scoring.score_registrations.attach(
+                ScoreStagePublication(task.task_id, STAGES[3], step.content_hash, step.products)
+            )
+            self._verified.pop(task.task_id, None)
+        return evidence
+
+    def _verify_task_evidence(self, task: TaskRecord, plan: DecisionAdvancementPlan) -> None:
+        """Self-consistent replacement artifacts cannot replace what this Task verified."""
+        states = {
+            v.stage_id: v for v in self.session.task_control_registry.work_items(task.task_id)
+        }
+        for stage in STAGES:
+            state = states.get(stage)
+            if (
+                state is None
+                or state.lifecycle.value != "VERIFIED"
+                or state.evidence != self._evidence(self._need(plan, stage))
+            ):
+                raise ValueError("research_update.task_evidence_invalid")
+
+    def reusable(self, plan: DecisionAdvancementPlan) -> UUID | None:
+        """Verify succeeded exact-plan task evidence, all stage products and current score source.
+
+        Args:
+            plan: Exact prepared plan whose authority is required.
+
+        Returns:
+            Reusable succeeded task identity, or None.
+
+        Raises:
+            ValueError: Existing task/product evidence differs or changed source requires a new
+                plan.
+        """
+        self._require(plan)
+        for task in self.session.task_control_registry.tasks():
+            if (
+                task.input.input_schema_id == SCHEMA
+                and task.lifecycle is TaskLifecycle.SUCCEEDED
+                and self._plan_of(task, current=False) == plan
+            ):
+                self._verify_task_evidence(task, plan)
+                for stage in STAGES:
+                    self._verify_products(plan, stage)
+                break
+        else:
+            return None
+        if self._source_now(recheck=True) != self._need(plan, STAGES[2]).source_hash:
+            raise ValueError("research_update.source_changed_requires_new_plan")
+        return cast(UUID, task.task_id)
+
+    def publication_task(self, publication_hash: str) -> UUID | None:
+        """Find one succeeded advancement task that produced an exact publication.
+
+        Args:
+            publication_hash: Exact retained update publication identity.
+
+        Returns:
+            Unique matching task identity, or None.
+
+        Raises:
+            ValueError: More than one succeeded task binds this publication.
+        """
+        matches = [
+            t.task_id
+            for t in self.session.task_control_registry.tasks()
+            if t.input.input_schema_id == SCHEMA
+            and t.lifecycle is TaskLifecycle.SUCCEEDED
+            and publication_hash in self._need(self._plan_of(t, current=False), STAGES[5]).products
+        ]
+        if len(matches) > 1:
+            raise ValueError("research_update.publication_task_ambiguous")
+        return matches[0] if matches else None
+
+    def final_names(self, task_id: UUID) -> tuple[str, ...]:
+        """The names of the publication a succeeded advancement task's readback reads as its
+        final, from its record (its final stage's last product): its content hash and its
+        reviews' digest; none for another Task or before its final stage is recorded, whose
+        readback refuses by its own first missing stage."""
+        task = self.session.task_control_registry.task(task_id)
+        if task.input.input_schema_id != SCHEMA or task.lifecycle is not TaskLifecycle.SUCCEEDED:
+            return ()
+        step = self._step(self._plan_of(task, current=False), STAGES[5])
+        products = () if step is None else step.products
+        if not products:
+            return ()
+        final = self._load("decision-candidates", products[-1], PortfolioUpdatePublication)
+        return final.content_hash, final.review_name
+
+    def produced(self, task_id: UUID, name: str) -> bool:
+        """Whether a succeeded advancement task's own final stage produced the publication a
+        review names, by its content hash or its rendering-free digest."""
+        task = self.session.task_control_registry.task(task_id)
+        if task.input.input_schema_id != SCHEMA or task.lifecycle is not TaskLifecycle.SUCCEEDED:
+            return False
+        products = self._need(self._plan_of(task, current=False), STAGES[5]).products
+        return name in products or any(
+            self._load("decision-candidates", h, PortfolioUpdatePublication).names(name)
+            for h in products
+        )
+
+    @verified_lifecycle_admissions()
+    def readback(
+        self, task_id: UUID | None = None, *, publication_hash: str | None = None
+    ) -> dict[str, object]:
+        """Read exact task/publication lineage and bounded QA update facts.
+
+        Args:
+            task_id: Optional exact task; otherwise select latest advancement task.
+            publication_hash: Optional exact publication bound to the task or its parent.
+
+        Returns:
+            No-update/task state or verified publication view with exact plan, target, counts and
+            completed score/model evidence.
+
+        Raises:
+            ValueError: Requested publication is not task-bound or completed task/product
+                verification fails.
+        """
+        task = (
+            self.session.task_control_registry.task(task_id)
+            if task_id
+            else next(
+                (
+                    t
+                    for t in reversed(self.session.task_control_registry.tasks())
+                    if t.input.input_schema_id == SCHEMA
+                ),
+                None,
+            )
+        )
+        if task is None:
+            return {"status": "NO_RESEARCH_UPDATE", "task_id": None}
+        plan = self._plan_of(task, current=False)
+        completed = task.lifecycle is TaskLifecycle.SUCCEEDED
+        value: PortfolioUpdatePublication | None
+        if completed:
+            self._verify_task_evidence(task, plan)
+            branch: tuple[PortfolioUpdatePublication, ...] | None = None
+            verified_feature_plans: dict[tuple[str, str, tuple[str, ...]], StrategyScorePlan] = {}
+            verified_feature_preparations: dict[str, FrozenFeaturePreparation] = {}
+            for stage in STAGES:
+                stage_branch = self._verify_products(
+                    plan,
+                    stage,
+                    verified_branch=branch,
+                    verified_feature_plans=verified_feature_plans,
+                    verified_feature_preparations=verified_feature_preparations,
+                )
+                if stage_branch is not None:
+                    branch = stage_branch
+            assert branch is not None
+            value = (
+                branch[-1]
+                if publication_hash is None
+                else next((v for v in branch if v.names(publication_hash)), None)
+            )
+            if value is None and plan.parent_hash is not None:  # named by its review or store
+                parent = self._parent(plan)
+                value = parent if parent is not None and parent.names(publication_hash) else None
+        else:
+            value = self._parent(plan)
+        if publication_hash is not None and (value is None or not value.names(publication_hash)):
+            raise ValueError("research_update.publication_not_bound_to_task")
+        if value is None:
+            return {
+                "status": task.lifecycle.value,
+                "task_id": str(task.task_id),
+                "failure_code": task.failure_code,
+            }
+        checkpoint = self.updates.store.load_decision_checkpoint(
+            value.input_checkpoint_hash or value.checkpoint_hash
+        )
+        history = (
+            self.updates.store.decision_history(checkpoint.history_hash)
+            if checkpoint.content_hash == plan.checkpoint_hash
+            else self.updates.history(plan.checkpoint_hash)
+        )
+        prefix = history[
+            : next(i for i, v in enumerate(history) if v.content_hash == value.content_hash) + 1
+        ]
+        body = self.updates.publication_body(
+            checkpoint,
+            value,
+            prefix,
+            task_id=task.task_id,
+            lifecycle=None if completed else task.lifecycle.value,
+        )
+        scores = (
+            tuple(
+                self.scoring.store.load_frozen_component_score(h)
+                for h in self._need(plan, STAGES[3]).products
+            )
+            if completed
+            else None
+        )
+        body["update"] = {
+            "plan_hash": plan.content_hash,
+            "target_session": plan.target.isoformat(),
+            "decision_count": len(plan.decision_sessions),
+            "requested_score_sessions": len(plan.score_sessions),
+            "score_artifact_prediction_calls": (
+                sum(v.prediction_calls for v in scores) if scores is not None else None
+            ),
+            "claim": value.claim,
+        }
+        if completed:
+            assert scores is not None
+            update = cast(dict[str, object], body["update"])
+            update["score_artifact_fit_calls"] = sum(v.fit_calls for v in scores)
+            update["model_set_publications"] = tuple(
+                dict.fromkeys(
+                    v.model_set_publication_hash
+                    for v in scores
+                    if v.model_set_publication_hash is not None
+                )
+            )
+            update["model_vintages"] = [
+                value.lifecycle.vintages(value.formation)
+                for identity in cast(tuple[str, ...], update["model_set_publications"])
+                if (
+                    value := self.scoring.store._load(
+                        "lifecycle-model-sets", identity, "content_hash", AlphaModelSetPublication
+                    )
+                )
+            ]
+        if not completed:
+            body["failure_code"] = task.failure_code
+        return body
+
+
+@dataclass
+class DecisionAdvancementCommand:
+    """Carry a prepared plan through the deterministic task admission/execution owner."""
+
+    application: DecisionAdvancementApplication
+    plan: DecisionAdvancementPlan | None = None
+    command_kind: str = ADVANCEMENT_TASK_KIND
+
+    def admit(self) -> CommandAdmission:
+        """Require a prepared plan and delegate exact advancement admission.
+
+        Returns:
+            Durable task admission from the retained application.
+
+        Raises:
+            ValueError: No plan is retained or application admission refuses it.
+        """
+        if self.plan is None:
+            raise ValueError("research_update.plan_required")
+        return self.application.admit(self.plan)
+
+    def execute(self, task_id: UUID, *, expected_task_hash: str | None = None) -> None:
+        """Delegate admitted advancement execution with optional optimistic task identity.
+
+        Args:
+            task_id: Exact admitted task.
+            expected_task_hash: Optional expected task identity.
+        """
+        self.application.execute(task_id, expected_task_hash=expected_task_hash)

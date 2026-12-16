@@ -1,0 +1,39 @@
+# AlphaLattice research workstation
+Last checked: 2026-12-22 against 0.2.15.2 at develop `a694bb399a472e9a47a148291780dd2413a8bd55`
+
+Give your Claude Code or Codex agent one research intent and the repository link.
+It installs AlphaLattice and continues in the same session. You can follow Tasks,
+results and reviews in Local Web. [Getting started](getting-started.md) covers
+first use. The [agent guide](../../AGENTS.md) owns procedures and person decisions.
+
+AlphaLattice calculates local equity research and records its evidence. Studies
+report historical research; an activated installed strategy can publish dated
+forward research positions. [Research flows](research-flows.md) explains their
+claims and limits. AlphaLattice executes no trades and promises no future returns.
+
+## Guides
+
+| Guide | Owner topic |
+| --- | --- |
+| [Getting started](getting-started.md) | Installation, first use, measured capacity |
+| [CLI](cli.md) | Answers, files, continuations, refusals |
+| [Research flows](research-flows.md) | Studies, books, forward research, review |
+| [Agents](agents.md) | Specialists, Goals, Team |
+| [Extending](extending.md) | Extension choices and trials |
+| [Plugins](plugins.md) | Write and verify a workspace plugin |
+| [Formula factors](formula-factors.md) | Formulas, recipes, trial, review |
+| [Data and care](data-and-care.md) | Updates, issues, backup, storage |
+| [Privacy](privacy.md) | Usage reader and controls |
+| [Telemetry conventions](telemetry.md) | Span, event, and attribute names |
+| [Third-party data](third-party-and-data.md) | Models, sources, terms |
+| [Temporal statements](temporal-statements.md) | Dates, membership, Sector, prices |
+| [Architecture](architecture.md) | Owners and boundaries |
+| [Release notes](release-notes.md) | Capabilities and platform context |
+
+For generated API documentation, use the [reference index](../index.md).
+
+## Read results within their scope
+
+Read each result's standing, input, method, coverage and temporal statement.
+Membership, Sector backfill, survivorship and price basis limit its claims.
+Command success and publication establish no scientific endorsement.

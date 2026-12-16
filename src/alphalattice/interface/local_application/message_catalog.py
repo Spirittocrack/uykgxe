@@ -1,0 +1,45 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+"""The id catalog owns the checked English aliases used by legacy message readers."""
+
+from collections.abc import Mapping
+from functools import cache
+from typing import Any, Final, Literal
+
+from alphalattice.capabilities.domain_contracts.project_layout import runtime_json
+
+_READ_BY_ID: Final = ("report.",)
+"""The families read by id alone: a page's short labels ("Next", "Checked") are no other reader's
+words, so their English is no alias and never rewords the same English elsewhere."""
+
+
+def english_message_ids(entries: Mapping[str, Any]) -> dict[str, str]:
+    """Resolve each MESSAGE's English form once; ambiguous aliases cannot be published."""
+    aliases: dict[str, str] = {}
+    for code, row in entries.items():
+        if not isinstance(row, Mapping) or row.get("kind") != "MESSAGE":
+            continue
+        if code.startswith(_READ_BY_ID):
+            continue
+        forms = row.get("words")
+        english = forms.get("en") if isinstance(forms, Mapping) else None
+        if not isinstance(english, str):
+            continue
+        if english in aliases or english in entries:
+            raise ValueError(f"messages: {code} duplicate or conflicting English alias {english!r}")
+        aliases[english] = code
+    return aliases
+
+
+def language_of(sentence: str) -> Literal["en", "zh"]:
+    """The language a person's own sentence is written in: Chinese when it holds any of it."""
+    return "zh" if any("\u4e00" <= letter <= "\u9fff" for letter in sentence) else "en"
+
+
+@cache
+def catalog_words() -> dict[str, dict[str, str]]:
+    """Project ids and their checked English aliases for both CLI and Workbench readers."""
+    entries = runtime_json("config/registries/messages.json")["entries"]
+    ids = {code: code for code, row in entries.items() if row["kind"] == "MESSAGE"}
+    return {
+        key: entries[code]["words"] for key, code in (ids | english_message_ids(entries)).items()
+    }

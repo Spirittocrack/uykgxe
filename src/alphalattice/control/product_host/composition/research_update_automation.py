@@ -1,0 +1,1023 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""Service-lifetime consent and wake over the existing Portfolio operations.
+
+It owns the Host's own update admissions: the daily automation the person enables, and the first
+use's dated update, admitted in the activation's act or, when its date's information is not yet
+available, held until then and run once.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import replace
+from datetime import date, datetime, timedelta
+from functools import partial
+from threading import RLock
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Self, cast
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, model_validator
+
+from alphalattice.capabilities.causal_inputs.availability import information_available_at
+from alphalattice.capabilities.domain_contracts.identity import canonical_hash
+from alphalattice.control.product_host.composition.application_session import (
+    WorkspaceApplicationSession,
+)
+from alphalattice.control.product_host.composition.goals import GoalApplication
+from alphalattice.control.product_host.composition.plain_refusals import explain, refused
+from alphalattice.control.product_host.maintenance.signals import (
+    MaintenanceBackgroundHost,
+    MaintenanceWakeController,
+)
+from alphalattice.control.product_host.publication.goals import (
+    RESUMES,
+    first_use_review_road,
+    sessions_of,
+)
+from alphalattice.control.workspace_runtime.content_store import CommittedIndex, CommittedKind
+from alphalattice.foundation.causal_outcomes.execution.readers import planned_local_qa_schedule
+from alphalattice.interface.local_application.cli_contract import (
+    REQUEST_PROVENANCE,
+    STOPPED_STATES,
+    RequestProvenance,
+    command,
+    entry,
+)
+from alphalattice.interface.local_application.dispatcher import LocalBackgroundDispatcher
+from alphalattice.interface.local_application.failure_codes import located_failure
+from alphalattice.interface.local_application.goals import target_sessions, update_offers
+from alphalattice.interface.local_application.portfolio_research import (
+    PortfolioResearchOperationRequest,
+)
+from alphalattice.kernel.execution import TIMERS, Timers
+
+if TYPE_CHECKING:
+    from alphalattice.control.product_host.composition.roads import Roads
+
+
+class ResearchUpdateAutomationSettings(BaseModel):  # type: ignore[misc]
+    """Seal caller-selected installed update packages with exact manifest and settings lineage."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    workspace_manifest_hash: str
+    previous_hash: str | None
+    enabled: bool
+    package_ids: tuple[str, ...]
+    capital_usd_by_package: dict[str, PositiveFloat] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    chosen_by: Literal["HUMAN", "INSTALLED_AGENT"]
+    content_hash: str
+
+    @classmethod
+    def create(cls, **values: object) -> Self:
+        """Seal explicit research update automation settings.
+
+        Args:
+            values: Explicit model fields excluding the generated self identity.
+
+        Returns:
+            Validated model with canonical content_hash; construction grants no execution or
+            publication authority.
+
+        Raises:
+            pydantic.ValidationError: Fields or declared consistency violate the concrete model.
+        """
+        if not values.get("capital_usd_by_package"):
+            values.pop("capital_usd_by_package", None)
+        return cls(**values, content_hash=canonical_hash(values))
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def identity(self) -> Self:
+        """Require ordered unique selected packages and exact enabled settings identity.
+
+        Returns:
+            This contract after its declared consistency checks.
+
+        Raises:
+            ValueError: Packages are unordered/duplicated, enabled selection is empty or
+                content_hash differs.
+        """
+        if (
+            self.package_ids != tuple(sorted(set(self.package_ids)))
+            or (self.enabled and not self.package_ids)
+            or self.content_hash
+            != canonical_hash(self.model_dump(mode="json", exclude={"content_hash"}))
+        ):
+            raise ValueError("research_update.automation_settings_invalid")
+        return self
+
+
+_AUTOMATION_SETTINGS = CommittedKind(
+    "research-update-automation",
+    "research-update-automation",
+    ResearchUpdateAutomationSettings,
+    "content_hash",
+)
+
+_MOVING = frozenset({"QUEUED", "RUNNING", "RECOVERY_REQUIRED", "CANCEL_REQUESTED"})
+"""An attended update still on its way, as its readback's status names it."""
+_STOPPED = frozenset({"BLOCKED", "CANCELLED"})
+"""An attended update that stopped: its words name the way on, never a new plan at once."""
+_INPUTS_NOT_READY = "strategy_score.workspace_inputs_not_ready"
+"""A plan refused while the workspace's inputs were not ready, as while another update's
+provider deferral holds them; the package is tried again once the worker is next idle."""
+
+
+class ResearchUpdateAutomation:
+    """One wake callback, not a Task runtime or an external/background service.
+
+    Settings use the existing write-once index. They grant scheduling only;
+    operations retain source access, fit budgets, Task identity and publication.
+    """
+
+    def __init__(
+        self,
+        *,
+        index: CommittedIndex,
+        workspace_manifest_hash: str,
+        installed_package_ids: tuple[str, ...],
+        clock: Callable[[], datetime],
+        execute: Callable[[PortfolioResearchOperationRequest], dict[str, object]],
+        resume: Callable[[], None] | None = None,
+        admit: Callable[[Callable[[], None]], None] | None = None,
+        timers: Timers = TIMERS,
+    ) -> None:
+        """Wire committed settings and a bounded service-lifetime maintenance host.
+
+        Args:
+            index: Deterministic committed settings index.
+            workspace_manifest_hash: Exact admitted workspace declaration.
+            installed_package_ids: Explicit installed strategy packages.
+            clock: Explicit observed-time source.
+            execute: Deterministic operation dispatch callback.
+            resume: At start, what holds the first use's dated update again when still owed.
+            admit: Reserve a held callback until its Task handoff completes.
+            timers: The Host's timer, which wakes both workers at their due times.
+        """
+        self.index, self.manifest_hash = index, workspace_manifest_hash
+        self.installed = installed_package_ids
+        self.clock, self.execute = clock, execute
+        self.wake = MaintenanceWakeController()
+        self.host = MaintenanceBackgroundHost(
+            wake=self.wake,
+            run_once=partial(admit, self._cycle) if admit else self._cycle,
+            clock=clock,
+            timers=timers,
+        )
+        # The first use's dated update: the same seam, one shot, never the daily schedule.
+        self.held_wake = MaintenanceWakeController()
+        self.held_host = MaintenanceBackgroundHost(
+            wake=self.held_wake,
+            run_once=partial(admit, self._run_held) if admit else self._run_held,
+            clock=clock,
+            timers=timers,
+        )
+        self._held: tuple[datetime, Callable[[], object]] | None = None
+        self._held_running = False
+        self.held_goal: UUID | None = None
+        self._resume = resume
+        self._lock = RLock()
+        self._started = False
+        self._closing = False
+        self._next_due: datetime | None = None
+        self._last_attempt: dict[str, object] | None = None
+        self._schedule_version = 0
+        self._pending: list[str] = []  # Scheduling order only; Tasks remain durable elsewhere.
+        self._round: date | None = None
+        """The session whose data readiness last owed every package its cycle."""
+        # Attendance: the update a package's cycle admitted or resumed, read once the Task
+        # worker is idle; when a deferred one may run again; and the packages refused while the
+        # workspace's inputs were not ready, cycled again once the worker is next idle.
+        self._watched: dict[str, str] = {}
+        self._retry: dict[str, datetime] = {}
+        self._after: list[str] = []
+
+    def settings(self) -> ResearchUpdateAutomationSettings | None:
+        """Walk committed settings lineage to its exact latest admitted record.
+
+        Returns:
+            Latest settings or None without settings.
+
+        Raises:
+            ValueError: Parent lineage is broken or cyclic.
+        """
+        current = None
+        seen: set[str] = set()
+        parent = None
+        while (
+            value := self.index.open(_AUTOMATION_SETTINGS, canonical_hash(["SETTINGS", parent]))
+        ) is not None:
+            if value.previous_hash != parent or value.content_hash in seen:
+                raise ValueError("research_update.automation_lineage_invalid")
+            seen.add(value.content_hash)
+            current = value
+            parent = value.content_hash
+        return current
+
+    def readback(self) -> dict[str, object]:
+        """Read scheduling status, admission, last attempt and maintenance failure.
+
+        Returns:
+            Disabled/enabled/reapproval/failure state, settings and next due time; source and fit
+            authority remain ungranted.
+        """
+        with self._lock:
+            value = self.settings()
+            admitted = value is not None and value.workspace_manifest_hash == self.manifest_hash
+            return {
+                "status": "DISABLED"
+                if value is None or not value.enabled
+                else (
+                    "AUTOMATION_CHECK_FAILED"
+                    if self.host.last_error_code is not None
+                    else "ENABLED_SERVICE_LIFETIME"
+                    if admitted
+                    else "SETTINGS_REAPPROVAL_REQUIRED"
+                ),
+                "settings": None if value is None else value.model_dump(mode="json"),
+                "next_due_at": None
+                if self._next_due is None or self.host.last_error_code is not None
+                else self._next_due.isoformat(),
+                "failure_code": self.host.last_error_code,
+                "last_attempt_in_service": self._last_attempt,
+                "source_or_fit_authority_granted": False,
+                "detail": (
+                    "Runs only while this Local Web service is running. Closing the browser "
+                    "is safe; exiting the service stops scheduling. "
+                    "Existing admitted Tasks may finish."
+                ),
+            }
+
+    def configure(
+        self,
+        *,
+        enabled: bool,
+        package_ids: tuple[str, ...],
+        chosen_by: Literal["HUMAN", "INSTALLED_AGENT"],
+    ) -> dict[str, object]:
+        """Commit an explicit installed-package selection and arm service-lifetime scheduling.
+
+        Args:
+            enabled: Whether scheduling is enabled.
+            package_ids: Explicit selected installed packages.
+            chosen_by: Declared human or installed-agent chooser.
+
+        Returns:
+            Current scheduling readback after exact settings reuse or commit.
+
+        Raises:
+            ValueError: Service is closing or a selected package is not installed.
+        """
+        with self._lock:
+            if self._closing:
+                raise ValueError("research_update.service_closing")
+            if not set(package_ids) <= set(self.installed):
+                raise ValueError("research_update.automation_package_not_installed")
+            old = self.settings()
+            if old is None or (old.enabled, old.package_ids, old.workspace_manifest_hash) != (
+                enabled,
+                tuple(sorted(set(package_ids))),
+                self.manifest_hash,
+            ):
+                value = ResearchUpdateAutomationSettings.create(
+                    workspace_manifest_hash=self.manifest_hash,
+                    previous_hash=None if old is None else old.content_hash,
+                    enabled=enabled,
+                    package_ids=tuple(sorted(set(package_ids))),
+                    chosen_by=chosen_by,
+                    capital_usd_by_package={} if old is None else old.capital_usd_by_package,
+                )
+                self._commit_settings(value)
+            elif self.host.last_error_code is None:
+                return self.readback()
+            self._arm(self.clock() if enabled else None)
+            self._pending = list(sorted(set(package_ids))) if enabled else []
+            self._attend_afresh()
+            return self.readback()
+
+    def set_capital(self, package: str, capital_usd: float) -> dict[str, object]:
+        """Change one installed book's liquidity input without arming or reapproving a schedule."""
+        with self._lock:
+            if self._closing:
+                raise ValueError("research_update.service_closing")
+            if package not in self.installed:
+                raise ValueError("research_update.automation_package_not_installed")
+            old = self.settings()
+            capitals = {} if old is None else dict(old.capital_usd_by_package)
+            if capitals.get(package, 0.0) != capital_usd:
+                if capital_usd:
+                    capitals[package] = float(capital_usd)
+                else:
+                    del capitals[package]
+                value = ResearchUpdateAutomationSettings.create(
+                    workspace_manifest_hash=self.manifest_hash
+                    if old is None
+                    else old.workspace_manifest_hash,
+                    previous_hash=None if old is None else old.content_hash,
+                    enabled=old is not None and old.enabled,
+                    package_ids=() if old is None else old.package_ids,
+                    chosen_by="HUMAN",
+                    capital_usd_by_package=capitals,
+                )
+                self._commit_settings(value)
+            return self.readback()
+
+    def _commit_settings(self, value: ResearchUpdateAutomationSettings) -> None:
+        self.index.commit(
+            _AUTOMATION_SETTINGS, canonical_hash(["SETTINGS", value.previous_hash]), value
+        )
+
+    def _attend_afresh(self) -> None:
+        """Forget what earlier cycles attended.
+
+        The next cycle reads each package's update from its durable Tasks again, its plan
+        answering one that waits.
+        """
+        self._schedule_version += 1
+        self._round = None
+        self._watched.clear()
+        self._retry.clear()
+        self._after.clear()
+
+    def _arm(self, value: datetime | None) -> None:
+        self._next_due = value
+        self.wake.set_next_due(value)
+        self.wake.event.set()
+
+    def start(self) -> None:
+        """Start the maintenance host and catch up from admitted settings and durable tasks."""
+        with self._lock:
+            value = self.settings()
+            if (
+                value is not None
+                and value.enabled
+                and value.workspace_manifest_hash == self.manifest_hash
+            ):
+                self._pending = list(value.package_ids)
+                self._attend_afresh()
+                self._arm(self.clock())  # Catch up from durable Tasks, not a remembered date.
+            self.host.start()
+            self.held_host.start()
+            self._started = True
+        if self._resume is not None:
+            self._resume()
+
+    def close(self, *, timeout: float | None) -> bool:
+        """Disarm scheduling and wait for the maintenance host within the declared bound.
+
+        Args:
+            timeout: Optional stop timeout; None waits for complete stop after the initial bounded
+                wait.
+
+        Returns:
+            Whether the maintenance host stopped.
+        """
+        self._closing = True
+        self._arm(None)
+        self.held_wake.set_next_due(None)
+        if not self._started:
+            return True
+        quiet = self.held_host.close(timeout=5.0 if timeout is None else timeout)
+        quiet = self.host.close(timeout=5.0 if timeout is None else timeout) and quiet
+        if not quiet and timeout is None:
+            self.held_host.wait_stopped()
+            self.host.wait_stopped()
+            quiet = True
+        return quiet
+
+    def keeps_host(self, goals: GoalApplication) -> bool:
+        """Retain only current held work or an admitted, armed automation wake."""
+        with self._lock:
+            pending, running, goal = self._held is not None, self._held_running, self.held_goal
+            armed = self._next_due is not None
+        if running:
+            return True
+        if pending:
+            head = goals.store.head(goal) if goal is not None else None
+            if goal is None or (head is not None and head.state == "OPEN"):
+                return True
+            self.hold(None, None, goal)
+        value = self.settings()
+        return bool(
+            armed
+            and value is not None
+            and value.enabled
+            and value.workspace_manifest_hash == self.manifest_hash
+        )
+
+    @property
+    def has_held_work(self) -> bool:
+        """Whether a held update is pending or still admitting its Task.
+
+        Returns:
+            True through the callback-to-dispatcher handoff, under the owner lock.
+        """
+        with self._lock:
+            return self._held is not None or self._held_running
+
+    def hold(
+        self, at: datetime | None, run: Callable[[], object] | None, goal: UUID | None = None
+    ) -> None:
+        """Hold the first use's dated update until its information is available; run it once.
+
+        It carries out the person's own named request, so the daily automation's setting does not
+        gate it, and it never arms the daily schedule.
+        None disarms only that Goal's pending hold; a claimed callback stays owned.
+        """
+        with self._lock:
+            if run is None and goal != self.held_goal:
+                return
+            self._held = (at, run) if at is not None and run is not None else None
+            self.held_goal = goal
+            self.held_wake.set_next_due(at if run is not None else None)
+        self.held_wake.event.set()
+
+    def _run_held(self) -> None:
+        with self._lock:
+            held, self._held = self._held, None
+            if held is not None and (self._closing or held[0] > self.clock()):
+                self._held, held = held, None
+            self._held_running = held is not None
+            # The wake's due time is the hold's own: one taken leaves none past due to spin on.
+            self.held_wake.set_next_due(None if self._held is None else self._held[0])
+        if held is not None:
+            try:
+                held[1]()
+            except Exception:
+                with self._lock:
+                    if self._held is None and not self._closing:
+                        # Kept and due, so the worker's backoff runs it again; never dropped.
+                        self._held = held
+                        self.held_wake.set_next_due(held[0])
+                raise
+            finally:
+                with self._lock:
+                    self._held_running = False
+
+    def command_completed(self) -> None:
+        """Wake once the dispatcher's queue is idle.
+
+        The remaining packages are cycled then, and the updates the automation attends: one it
+        admitted or resumed is read then.
+        """
+        with self._lock:
+            # A package refused while the inputs were not ready is owed this event, never a
+            # cycle due now: cycled at once, two refused packages would alternate forever.
+            self._pending += [p for p in self._after if p not in self._pending]
+            self._after.clear()
+            if (self._pending or self._watched) and not self._closing:
+                self._arm(self.clock())
+
+    def _cycle(self) -> None:
+        with self._lock:
+            settings = self.settings()
+            if (
+                self._closing
+                or settings is None
+                or not settings.enabled
+                or settings.workspace_manifest_hash != self.manifest_hash
+            ):
+                self._arm(None)
+                return
+            watched = dict(self._watched)
+            schedule_version = self._schedule_version
+        # The updates earlier cycles admitted or resumed, read now the worker is idle.
+        reads = {
+            package: self.execute(
+                PortfolioResearchOperationRequest(
+                    operation="RESEARCH_UPDATE_READBACK", task_id=UUID(task_id)
+                )
+            )
+            for package, task_id in watched.items()
+        }
+        with self._lock:
+            if self._closing or self._schedule_version != schedule_version:
+                return
+            now = self.clock()
+            # Data readiness already applies this operational two-hour Yahoo
+            # finality delay; this schedules a check, not a data-availability claim.
+            ready = [
+                (p.formation_session, information_available_at(p.formation_close_at))
+                for p in planned_local_qa_schedule(
+                    now.date() - timedelta(days=14), now.date() + timedelta(days=14)
+                )
+            ]
+            latest = max((session for session, at in ready if at <= now), default=None)
+            for package, read in reads.items():
+                self._settle(package, watched[package], read, latest)
+            if latest is not None and latest != self._round:
+                # A session's data is ready: every package is owed its cycle.
+                self._round = latest
+                self._pending += [p for p in settings.package_ids if p not in self._pending]
+            # A deferred update is resumed once its retry time has passed, and a package refused
+            # while the workspace's inputs were not ready is tried again.
+            owed = [
+                p for p, at in sorted(self._retry.items(), key=lambda item: item[1]) if at <= now
+            ]
+            for package in owed:
+                del self._retry[package]
+            self._pending += [p for p in owed if p not in self._pending]
+            self._arm(min([min(at for _, at in ready if at > now), *self._retry.values()]))
+            if not self._pending:
+                return
+            package = self._pending.pop(0)
+        plan = self.execute(
+            PortfolioResearchOperationRequest(
+                operation="RESEARCH_UPDATE_PLAN",
+                strategy_package_id=package,
+            )
+        )
+        with self._lock:
+            # Disabling while PLAN is opening artifacts prevents admission.
+            if self._closing or self._schedule_version != schedule_version:
+                return
+            result = plan
+            if plan.get("status") == "PLANNED":
+                result = self.execute(
+                    PortfolioResearchOperationRequest(
+                        operation="RESEARCH_UPDATE_RUN",
+                        update_plan_hash=str(plan["update_plan_hash"]),
+                    )
+                )
+            self._last_attempt = {
+                "strategy_package_id": package,
+                "settings_hash": settings.content_hash,
+                "observed_at": now.isoformat(),
+                "outcome": result,
+            }
+            if result.get("task_id"):
+                self._watched[package] = str(result["task_id"])
+            elif result.get("retry_after_at"):
+                # Its deferred update, refused before its retry time, is resumed then.
+                at = datetime.fromisoformat(str(result["retry_after_at"]))
+                self._retry[package] = at
+                if self._next_due is None or at < self._next_due:
+                    self._arm(at)
+            elif str(result.get("failure_code") or "").partition(":")[0] == _INPUTS_NOT_READY:
+                self._after.append(package)
+            if self._pending and not result.get("task_id"):
+                self._arm(self.clock())
+
+    def _settle(
+        self, package: str, task_id: str, read: dict[str, object], latest: date | None
+    ) -> None:
+        """Settle an update this automation admitted or resumed, read once the worker is idle.
+
+        Still on its way, it is read at the next idle; deferred, it is resumed at its retry
+        time; published short of the latest ready session, that session is planned at once;
+        stopped, its words name the way on and the next ready session plans again.
+        """
+        status = read.get("status")
+        if status in _MOVING or self._watched.get(package) != task_id:
+            return
+        del self._watched[package]
+        if status == "DEFERRED":
+            retry = read.get("retry_after_at")
+            if retry is not None:
+                self._retry[package] = datetime.fromisoformat(str(retry))
+            return
+        update = read.get("update")
+        target = update.get("target_session") if isinstance(update, dict) else None
+        if (
+            status not in _STOPPED
+            and target is not None
+            and latest is not None
+            and date.fromisoformat(str(target)) < latest
+            and package not in self._pending
+        ):
+            self._pending.append(package)
+
+
+class _Host(Protocol):
+    """What the first use's update reads and acts through: the Host's operations."""
+
+    @property
+    def goals(self) -> GoalApplication: ...
+
+    @property
+    def dispatcher(self) -> LocalBackgroundDispatcher: ...
+
+    @property
+    def workspace_session(self) -> WorkspaceApplicationSession: ...
+
+    @property
+    def automation(self) -> ResearchUpdateAutomation | None: ...
+
+    @property
+    def roads(self) -> Roads: ...
+
+    def execute(
+        self, request: PortfolioResearchOperationRequest, *, caller: Any = ...
+    ) -> dict[str, object]: ...
+
+
+def dated_plan(
+    plan: Callable[[str, date | None], dict[str, object]],
+    request: PortfolioResearchOperationRequest,
+    now: datetime,
+) -> dict[str, object]:
+    """Plan an update and name the positions it yields by their trade date and as-of close.
+
+    The market's form: positions are named by the session they are entered on, the trade date,
+    and decided at the close before it, their as-of. A named date (`positions_date`) is planned
+    through its as-of session, as the first use plans its date (`target_sessions`); with none the
+    latest completed close is the as-of, and the next session is the date. A named date is never
+    answered with another date's plan: an update still on its way for the book refuses it.
+    """
+    package = str(request.strategy_package_id)
+    offer: dict[str, object] = {"operation": "RESEARCH_UPDATE_PLAN", "strategy_package_id": package}
+    latest = {"update": {"operation": "RESEARCH_UPDATE_READBACK", "strategy_package_id": package}}
+    named = _named_date(request, now, offer)
+    if named is not None and "status" in named:
+        return named
+    through = request.observed_through if named is None else str(named["formation_session"])
+    try:
+        answer = plan(package, None if through is None else date.fromisoformat(through))
+    except ValueError as error:
+        code = str(error)
+        if code == "research_update.target_before_publication":
+            return {**refused(code), "next_requests": latest}
+        if named is None or code != "research_update.target_not_completed":
+            raise
+        timing: dict[str, object] = {
+            k: named[k] for k in ("information_available_at", "reading") if k in named
+        }
+        dated = {**offer, "positions_date": request.positions_date}
+        return {**refused(code), **timing, "next_requests": {"plan": dated}}
+    target = answer.get("target_session")
+    if named is not None and target is not None and target != through:
+        return _behind(answer, str(target), str(through), offer, request, latest)
+    found = named or _as_of(target)
+    if found is None or answer.get("status") == "REFUSED":
+        return answer
+    entry, as_of = found["entry_session"], found["formation_session"]
+    return {
+        **answer,
+        "positions_for": {
+            "trade_date": entry,
+            "as_of_session": as_of,
+            "as_of_close_at": found["information_cutoff_at"],
+            "reading": f"These are the {entry} positions: decided at the {as_of} close, entered "
+            f"at the {entry} open.",
+        },
+    }
+
+
+def _behind(
+    answer: dict[str, object],
+    target: str,
+    through: str,
+    offer: dict[str, object],
+    request: PortfolioResearchOperationRequest,
+    latest: Mapping[str, object],
+) -> dict[str, object]:
+    """Refuse a named date another update owns, with that update's Task's own way on.
+
+    A date after the owner's close is planned once the owner ends; a date before it needs no
+    new plan, since its positions stand in what the book publishes.
+    """
+    owner = cast("dict[str, str]", answer.get("in_flight") or {})
+    task_id = owner.get("task_id")
+    moving = owner.get("lifecycle") not in STOPPED_STATES
+    way = (
+        {}
+        if task_id is None
+        else {"task": {"operation": "STATUS" if moving else "TASK_RECOVERY", "task_id": task_id}}
+    )
+    if through < target:
+        return {
+            **refused(f"research_update.date_before_update:{target}"),
+            "next_requests": {**latest, **way},
+        }
+    dated = {**offer, "positions_date": request.positions_date}
+    return {
+        **refused(f"research_update.date_behind_update:{target}"),
+        "next_requests": {**way, "plan": dated},
+    }
+
+
+def _named_date(
+    request: PortfolioResearchOperationRequest, now: datetime, offer: dict[str, object]
+) -> dict[str, object] | None:
+    """The sessions of the date a plan names, or its refusal with the plan for a lawful date."""
+    if request.positions_date is None:
+        return None
+    if request.observed_through is not None:
+        dated = {**offer, "positions_date": request.positions_date}
+        return {**refused("research_update.date_and_through"), "next_requests": {"plan": dated}}
+    try:
+        named = date.fromisoformat(request.positions_date)
+    except ValueError:
+        return refused("research_update.date_invalid")
+    reading = target_sessions(named, now, for_preparation=True, held=False)
+    code = str(reading.get("failure_code") or "")
+    if not code:
+        return reading
+    nearest = str(reading["nearest_date"])
+    kind = code.removeprefix("first_use.")  # its date rule, worded for a plan
+    return {
+        **refused(f"research_update.{kind}:{nearest}"),
+        "next_requests": {"plan": {**offer, "positions_date": nearest}},
+    }
+
+
+def _as_of(target: object) -> dict[str, object] | None:
+    """The trade date an undated plan's as-of close yields, as `target_sessions` reads one."""
+    if not isinstance(target, str):
+        return None
+    with suppress(ValueError, KeyError, LookupError, StopIteration):
+        as_of = date.fromisoformat(target)
+        schedule = planned_local_qa_schedule(as_of, as_of + timedelta(days=14))
+        point = next(p for p in schedule if p.formation_session == as_of)
+        return {
+            "entry_session": point.entry_session.isoformat(),
+            "formation_session": as_of.isoformat(),
+            "information_cutoff_at": point.formation_close_at.isoformat(),
+        }
+    return None
+
+
+def first_update(
+    host: _Host,
+    activated: dict[str, object],
+    provenance: RequestProvenance | None,
+    *,
+    held: UUID | None = None,
+) -> dict[str, object]:
+    """The activated strategy's first update, admitted in the activation's own act.
+
+    The person's activation and the first use's agent's alike plan the update for the first use's
+    named date while its goal delegates, else for the latest completed session, and admit its run,
+    so neither waits on the other. It is recorded under the first use, whose lead's goal wait sees
+    it end, and the Host wakes a Codex lead's session when it does. A named date whose information
+    is not yet available is held until it is (`ResearchUpdateAutomation.hold`) and then run once,
+    recorded under the goal while it stays open (`held`); the delegation still ends on time. The
+    first use's review road starts on the activated book first, admitted or held update alike,
+    and is handed the update once it is admitted.
+    """
+    if held:
+        first_use = host.goals.store.head(held)
+        if getattr(first_use, "state", None) != "OPEN":
+            return {}
+    else:
+        first_use = host.goals.first_use()
+    live = (
+        first_use
+        if first_use is not None and (host.goals.first_use_delegation(first_use)["active"] or held)
+        else None
+    )
+    named = None if live is None else live.declaration.target_date
+    scope = (
+        REQUEST_PROVENANCE.set(
+            replace(provenance or RequestProvenance(), goal_id=str(live.goal_id))
+        )
+        if live is not None
+        else None
+    )
+    run, dated, road, road_refused = None, None, None, None
+    try:
+        if live is not None:
+            try:
+                road = (
+                    first_use_review_road(host.goals.store.attributed(live.goal_id))
+                    if held
+                    else _review_road(host, activated, live.goal_id)
+                )
+            except (ValueError, OSError, KeyError) as error:  # the update stands: said, not lost
+                road_refused = located_failure(error, "road.refused")
+        dated = None if named is None else target_sessions(named, host.dispatcher.clock())
+        plan = host.execute(
+            PortfolioResearchOperationRequest(
+                operation="RESEARCH_UPDATE_PLAN",
+                strategy_package_id=str(activated["strategy_package_id"]),
+                observed_through=None if dated is None else str(dated["formation_session"]),
+            )
+        )
+        run = (
+            host.execute(
+                PortfolioResearchOperationRequest(
+                    operation="RESEARCH_UPDATE_RUN",
+                    update_plan_hash=str(plan["update_plan_hash"]),
+                )
+            )
+            if plan.get("status") == "PLANNED"
+            else None
+        )
+        if run is not None and run.get("task_id") and road is not None:
+            road_refused = host.roads.given(road, {"update_task_id": str(run["task_id"])})
+    except (ValueError, OSError, KeyError) as error:
+        # A date outside the calendar or an owner's refusal leaves the activation standing.
+        failure = located_failure(error, "research_update.refused")
+        plan = {"status": "REFUSED", **failure, **explain(str(failure["failure_code"]))}
+    finally:
+        if scope is not None:
+            REQUEST_PROVENANCE.reset(scope)
+    plan = _held_until(host, activated, provenance, plan, dated, live)
+    task = None if run is None else run.get("task_id")
+    if task and live is not None:
+        _wake_codex(host, live.goal_id, str(task))
+    offered = dict(cast(dict[str, object], activated.get("next_requests") or {}))
+    offered |= update_offers(offered.pop("update", None), named, task)
+    if road is not None:
+        offered["review"] = {"operation": "ROAD_RUN", "road_id": road}
+    kept: tuple[str, ...] = ("status", "target_session", "update_plan_hash", "failure_code")
+    kept += ("detail", "next_action", "next_requests", "held_until", "reading", "positions_for")
+    return {
+        "update": {
+            "plan": {key: plan[key] for key in kept if key in plan},
+            **({"run": run} if run is not None else {}),
+            **({"review_road": road_refused} if road_refused is not None else {}),
+        },
+        "next_requests": offered,
+    }
+
+
+def _held_until(
+    host: _Host,
+    activated: dict[str, object],
+    provenance: RequestProvenance | None,
+    plan: dict[str, Any],
+    dated: dict[str, object] | None,
+    live: Any,
+) -> dict[str, Any]:
+    """The plan, held when its named date's information is not yet available: the update runs
+    once at that time, and the goal's ledger keeps the hold for a Host that starts again."""
+    code = str(plan.get("failure_code") or "").partition(":")[0]
+    if code != "research_update.target_not_completed" or dated is None or live is None:
+        return plan
+    at = datetime.fromisoformat(str(dated["information_available_at"]))
+    if host.automation is None or at <= host.dispatcher.clock():
+        return plan
+    run = partial(first_update, host, activated, provenance, held=live.goal_id)
+    host.automation.hold(at, run, live.goal_id)
+    held = {"package": str(activated["strategy_package_id"]), "at": str(at)}
+    if folder := activated.get("bundle_directory"):
+        held["bundle_directory"] = str(folder)
+    host.goals.store.attribute(live.goal_id, {"held_update": held})
+    return {**plan, "held_until": at.isoformat(), "reading": dated.get("reading")}
+
+
+def resume_first_use_review(host: _Host) -> dict[str, str] | None:
+    """The review a resumed first use goes on with, by its package and folder: the one its ended
+    delegation stopped, started again on the activated book in the same folder, under the new
+    goal's own delegated network. It is handed the date's update already admitted; with none,
+    that date is planned as at the activation (`first_update`). A step the stopped road is in
+    the middle of finishes first, so the two never walk together.
+
+    None where the first use was not activated, its review is published or the person stopped
+    the network.
+    """
+    goals = host.goals
+    goal = goals.first_use()
+    if goal is None or not goals.first_use_delegation(goal)["active"]:
+        return None
+    earlier = first_use_review_road(goals.store.first_use_attributed(goal.goal_id))
+    own = first_use_review_road(goals.store.attributed(goal.goal_id))
+    state = None if earlier is None else host.roads.ledger.read(earlier)
+    if state is None or not any(RESUMES in e for e in goals.store.attributed(goal.goal_id)):
+        return None
+    activated = {key: state.inputs[key] for key in _ACTIVATED if key in state.inputs}
+    if own is None and state.ended is None:
+        host.roads.cancel(state.road_id)
+        state = host.roads.ledger.read(state.road_id) or state
+    if own is None and state.ended == "CANCELLED":
+        requester = REQUEST_PROVENANCE.get() or RequestProvenance()
+        token = REQUEST_PROVENANCE.set(replace(requester, goal_id=str(goal.goal_id)))
+        try:
+            host.execute(
+                PortfolioResearchOperationRequest(
+                    operation="NETWORK_ACCESS_SET", network_enabled=True
+                ),
+                caller="EXTERNAL_AUTOMATION",
+            )
+            if (update := state.inputs.get("update_task_id")) is None:
+                first_update(host, dict(activated), REQUEST_PROVENANCE.get())
+            elif (road := _review_road(host, dict(activated), goal.goal_id)) is not None:
+                host.roads.given(road, {"update_task_id": str(update)})
+        finally:
+            REQUEST_PROVENANCE.reset(token)
+        own = first_use_review_road(goals.store.attributed(goal.goal_id))
+    if own is None or own not in host.roads.ledger.unended():
+        return None
+    folder = host.workspace_session.workspace / str(activated["bundle_directory"])
+    package = str(activated["strategy_package_id"])
+    return {"strategy_package_id": package, "bundle_directory": str(folder)}
+
+
+_ACTIVATED: Final = ("strategy_package_id", "book_task_id", "bundle_directory")
+"""What a first use's review road was given at the activation."""
+
+
+def _review_road(host: _Host, activated: dict[str, object], goal_id: UUID) -> str | None:
+    """The first use's review road on the activated book, approved by the Host at the activation,
+    before its update is admitted or while it is held, as the goal's requester and under its
+    delegation, so neither the agent nor the person starts it. It prepares in the folder the
+    activation named, else the first use's own. Its first step waits on the Evidence install the
+    Host admitted at the book run's result (`first_use_evidence.install_at_book`), handed over as
+    a late input; the book's Evidence and Analysts then run, and its date step holds until the
+    Host hands it the admitted update (`Roads.given`) and that update's Task ends, so the review
+    reads the date's positions only once their publication is committed. The goal's ledger names
+    the road, which a first-use stop cancels. With the network not allowed (the person's own
+    stop), or no activated book, none is approved: the review stays the agent's to start.
+    """
+    from alphalattice.control.workspace_runtime.network_access import (  # lazy: activation only
+        network_access,
+    )
+    from alphalattice.interface.local_application.client import (  # lazy: activation only
+        first_use_review,
+    )
+
+    from .first_use_evidence import evidence_install_of  # lazy: activation only
+
+    workspace = host.workspace_session.workspace
+    if not network_access(workspace, now=host.dispatcher.clock()).allowed:
+        return None
+    folder = activated.get("bundle_directory")
+    package = str(activated["strategy_package_id"])
+    book = activated.get("book_task_id")
+    if not book:
+        return None
+    document = first_use_review(package, None if folder is None else str(folder), book=str(book))
+    install = evidence_install_of(host.goals.store.first_use_attributed(goal_id))
+    # The road is the goal's session's (a held update's own request names none): its person
+    # questions and bundles are that session's, as the agent's own approval would make them.
+    sender = REQUEST_PROVENANCE.get() or RequestProvenance(goal_id=str(goal_id))
+    if sender.session is None and (named := sessions_of(host.goals.store.attributed(goal_id))):
+        sender = replace(sender, vendor=named[0]["vendor"], session=named[0]["session_id"])
+    token = REQUEST_PROVENANCE.set(sender)
+    try:
+        answer = host.roads.run(
+            road=document["road"],
+            given={**document["road_inputs"], **({"evidence_install": install} if install else {})},
+            road_id=None,
+            decision=None,
+            checkpoint=None,
+            wake=None,
+            wait_seconds=_APPROVE_SECONDS,
+            caller="EXTERNAL_AUTOMATION",
+        )
+    finally:
+        REQUEST_PROVENANCE.reset(token)
+    road = answer.get("road_id")
+    if road is None:
+        raise ValueError(str(answer.get("failure_code") or "road.refused"))
+    host.goals.store.attribute(goal_id, {"review_road": str(road)})
+    return str(road)
+
+
+_APPROVE_SECONDS: Final = 0.001
+"""The approval's own wait: the road walks on the wake thread, so the activation never waits."""
+
+
+def _wake_codex(host: _Host, goal_id: UUID, task: str) -> None:
+    """Register the Codex lead's wake on the admitted update, as a goal's session holds it."""
+    read = command(
+        {"operation": "STATUS", "task_id": task}, prefix=entry(host.workspace_session.workspace, ())
+    )
+    for session in sessions_of(host.goals.store.attributed(goal_id)):
+        # A wake not registered leaves the admitted update to its offered status read.
+        with suppress(ValueError, OSError):
+            if session["vendor"] == "codex":
+                host.workspace_session.task_control_registry.register_wake(
+                    UUID(task),
+                    session["session_id"],
+                    str(read),
+                    observed_at=host.dispatcher.clock(),
+                )
+
+
+def resume_held(host: _Host) -> None:
+    """At Host start, hold the first use's dated update again while its goal is open.
+
+    The goal's ledger names the held package; the update's own plan reuses what already ran, so
+    holding it again never admits it twice.
+    """
+    first = host.goals.first_use()
+    if first is None or first.state != "OPEN" or host.automation is None:
+        return
+    entries = host.goals.store.attributed(first.goal_id)
+    held = [cast(dict[str, str], e["held_update"]) for e in entries if "held_update" in e]
+    if held:
+        activated: dict[str, object] = {"strategy_package_id": held[-1]["package"]}
+        if folder := held[-1].get("bundle_directory"):
+            activated["bundle_directory"] = folder
+        at = max(datetime.fromisoformat(str(held[-1]["at"])), host.dispatcher.clock())
+        run = partial(first_update, host, activated, None, held=first.goal_id)
+        host.automation.hold(at, run, first.goal_id)
+
+
+def require_service_operation(operation: str, caller: str) -> None:
+    """Keep service automation within its existing admitted operation set."""
+    if caller == "SERVICE_AUTOMATION" and operation not in {
+        "RESEARCH_UPDATE_PLAN",
+        "RESEARCH_UPDATE_RUN",
+        "RESEARCH_UPDATE_READBACK",
+        # The Host's Forward prewarm reads only retained results and updates.
+        "REPORT",
+        "EXPERIMENT_READBACK",
+        "PORTFOLIO_UPDATE_READBACK",
+        "PORTFOLIO_READBACK",
+    }:
+        raise ValueError("research_update.automation_operation_not_admitted")

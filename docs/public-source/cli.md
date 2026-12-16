@@ -1,0 +1,499 @@
+# Use the CLI
+Last checked: 2026-12-22 against 0.2.15.2 at develop `a694bb399a472e9a47a148291780dd2413a8bd55`
+
+Use `alphalattice <noun> <verb>`. Global `--workspace`, `--view`,
+`--goal` and `--lang` options work before the noun or after the action. Most
+operations need the workspace's Host; an agent session binds itself by working
+on that workspace. A command that needs the Host starts an initialized
+workspace's Host when none answers; later commands reuse it. Global
+`--data-root <dir>` names the data root for one command and the Host it starts,
+in place of `ALPHALATTICE_DATA_ROOT`. The last `--data-root` wins if repeated.
+Give an absolute folder without leading or trailing whitespace. Empty, padded
+or relative values are refused before the command runs. An existing workspace
+supplies its recorded data root when you use `--workspace` alone. If an explicit
+`--data-root` conflicts, remove it and retry. On Windows Codex, when you start a new
+workspace such as `workspaces/my-research` under the folder opened in Codex, the CLI
+defaults to `alphalattice-data` in that folder. An explicit data root takes
+precedence. Other unbound Windows launches with a redirected sandbox profile ask
+for an explicit root and offer the ordinary user location if it can be identified.
+On Windows Codex, an explicit or implicit start is refused before launch and
+names the MCP tool `serve_workspace` and its arguments, described below. Once its
+Host is ready, retry the operation that triggered an implicit start. For an explicit `serve`, the readiness result completes
+startup. Offered commands use your safe launch prefix.
+A uvx line that carries a
+credential, such as a signed package URL, is never repeated: its offers name
+the environment's `alphalattice` instead. [Getting started](getting-started.md) covers installation;
+the [agent guide](../../AGENTS.md) owns procedures and person decisions.
+
+```powershell
+alphalattice workspace show
+```
+
+`workspace show` offers `intents`. Each answer's top-level `next_action` and
+`next_requests` decide the continuation; a nested hint describes only its part.
+Returned commands are complete requests; templates still need their `choose`
+fields. Help and `operation list` describe installed operations and grant no
+permission. `--lang zh` changes detail wording with English fallback; codes,
+fields and authority stay unchanged.
+
+For all registered commands by help group, see the [Command reference](commands.md).
+
+If a Host stops at its memory limit or aborts, the next Host keeps the interrupted
+Task available through `recovery show`. When `recovery run` hands the Task back
+to its worker, `previous_stop` gives the earlier failure code and its cause.
+
+If reading back an already published activation runs out of memory, its reply
+stays `ACTIVATED` and the first update answers separately. The
+`manifest_readback` or `date_readback` field names the allocation refusal.
+
+## Background Host residency
+
+Since 0.2.10, a detached Host stops after 15 idle minutes when it has no work due.
+To keep a Host resident for one launch, run:
+
+```powershell
+alphalattice serve --detach --resident
+```
+
+Set `ALPHALATTICE_HOST_RESIDENT=1` in the environment for future launches,
+including Hosts started on demand. Set it to `0` to use idle shutdown, or pass
+`--no-resident` to use idle shutdown for one launch. Any other value is refused
+when the Host starts. These choices apply when a new Host starts. Use
+`alphalattice host stop` to start a 30-second shutdown window. A reply that the
+Host is stopping lists any Tasks still settling. If the Host cannot get that list
+in time, the command can refuse and say the Host still owns work in the workspace.
+
+If the Host forces a shutdown, it tries to stop its child processes and exits.
+The Host log records what is still running, any Tasks it could not read, and
+whether it could confirm that the child processes stopped. The next Host resumes
+Tasks it can recover. Use `recovery show` to check any Task that still needs
+attention.
+
+A start-capable command reuses the Host already serving this workspace on the
+current build. If a previous build's Host refuses to stop, the command reports
+the refusal. During shutdown, a command waits for the Host's writer lease even
+after discovery disappears. If the lease is still held at the deadline, the
+refusal says to retry after the Host releases it. If another workspace holds the
+data root, the command reports that Host and leaves it serving. Doctor,
+discovery, and Task follow only read an existing Host.
+
+A resident Host releases its workspace database connections and workspace
+writer lease after two idle minutes and reopens them on the next request. It
+keeps its data-root lease while it serves. After thirty idle minutes
+or under memory pressure it also unloads models, retires extra workers, and
+releases the history reader, verified-content cache and Evidence review runtime.
+They reopen or refill on their next use.
+Terminal-attached Hosts also trim by default and continue serving.
+
+## Open the Workbench
+
+On a serving Host, run `alphalattice --workspace <workspace> workbench link`.
+Open the answer's `workbench.launch_url` in a browser. Each link opens once.
+Run the command again to get another link. If your Session is already bound,
+you can omit `--workspace`. The offer appears in the displayed answer and
+stays out of the file written by `--output`.
+
+## MCP over stdio
+
+Configure your MCP client to launch the installed `alphalattice-mcp` command with
+`--workspace <dir>`, or omit that argument to use the current agent binding.
+For example, in a shell with the installation on its path:
+
+```text
+alphalattice-mcp --workspace /path/to/workspace
+```
+
+The AlphaLattice plugin for Claude Code registers this server, launched by name
+as `alphalattice-mcp`. It starts where AlphaLattice is installed as a tool
+(`uv tool install`, as [Upgrading](upgrading.md) shows) or its scripts are
+otherwise on the path Claude Code runs with; a release run through uvx in its
+isolated mode puts nothing on that path, so Claude Code reports the server as failed and its
+agents use the CLI as before. AlphaLattice's specialist subagents always send their
+routes through the CLI: a subagent working in the background cannot ask you to approve
+an MCP tool, so its call would be refused. The server's tools are a first use's own requests, each
+named by its command (`workspace show` is `workspace_show`, `road run` is
+`road_run`, `bundle submit` is `bundle_submit`), with the command's fields. The
+commands the client composes stay the CLI's: those that send several requests
+(`first-use prepare`, `review continue`, `committee wait`), and `bundle prepare`,
+which writes the folder a specialist reads. A question for the person is still
+asked in its own words and relayed with them, as the CLI's answers say. The server uses
+the workspace's existing Host and returns product refusals as
+tool results with the original code and available next steps. A blocked or
+cancelled Task can still be read. The server's stdout carries MCP messages,
+and diagnostics appear on stderr. Closing the client's input ends the stdio
+session and releases any pending Host read connection. Task state stays with
+the Host.
+
+On Windows, the server offers Codex one more tool. `serve_workspace` starts or
+reuses the Host of a workspace inside the folder Codex opened and returns the
+launch line. Codex runs its MCP servers outside a turn's sandbox and each command
+a turn runs inside it, so a Codex session's own `serve` is refused before launch
+and names this tool and its arguments. The server chooses the data root as the
+CLI does, and a Host it starts ends with the Codex session. Once the project's first use
+has opened, the tool named with no workspace serves the one that first use recorded. While
+that first use is unfinished, starting a new workspace, here or with `serve`, starts the
+recorded one instead; the answer's `first_use` gives its date and the commands that resume
+it. Once it has completed, a start naming another is refused with the recorded workspace's
+start. `serve --new-research` starts separate research either way. A release folder's
+declaration names the sha256 of its wheel and two runtime files: the server starts with
+the session, before any install, only from verified copies of those files, and its first
+start downloads their locked set. A changed or missing file refuses the start.
+First use from a release folder checks the release's own launcher. If the check fails,
+the reply names the launcher and the reason. The project's Codex settings make the first
+turn wait for the server. If Codex still lists no `serve_workspace`, the server may be
+starting: ask the person to send any message, then look again. If it is still absent,
+Codex has not loaded the server, which it does only in a trusted project: tell the
+person so, and stop.
+
+To run Portfolio research through ordinary MCP tools:
+
+1. Call `strategy_book_run` with a `spec`. Save the returned `task_id` when
+   the Host admits work. An exactly reused result returns its `result_hash`.
+2. Call `wait_task` with that ID and `deadline_seconds` (up to 540), the time remaining
+   before your client's tool timeout. The tool bounds its wait below that
+   deadline and returns the latest Host status. Clients that send an MCP
+   progress token receive progress as the Host starts and verifies work.
+3. After a timeout or disconnect, use `task_show` with the same ID to read
+   the retained Task. Call `task_cancel` to request cancellation explicitly.
+   If the Host is stopped, use `task_show` to attach before retrying `wait_task`.
+
+Use `issue_list` to find a blocked preparation's exact remediation
+choices. `resolve_data_issue` returns `PENDING_APPROVAL` with the person's
+workspace-specific `issue delegate` command when the Host offers that grant.
+Use the blocked preparation's `task_id` to request approval. After the person
+grants it, repeat the same choice with the returned `data_issue_grant_hash`
+as the sole Task selector. The Host verifies the grant and reuses the decision
+receipt on exact retries. Approving a tool in the MCP client grants permission
+to call the tool. The person's data decision goes through AlphaLattice.
+
+If `wait_task` or `resolve_data_issue` reports `local_client.workspace_absent`
+and offers `next_requests.retry.mcp_tool`, call that tool with all the
+arguments it gives. The retry keeps the original deadline or Task selector
+and adds the workspace the server found in this project.
+
+Large tool replies have a summary of up to 8 KiB and a `resource_uri`. Read the
+URI with `resources/read` in the workspace that received it. The resource is
+the original saved JSON answer, including its UTF-8 bytes. The stdio session
+keeps its eight newest result resources, which expire when that session ends.
+
+## Answers and refusals
+
+The envelope carries `operation`, `outcome`, `status`, `data`, `failure_code`,
+`detail`, `next_requests`, `next_commands`, `next_templates`, timing and context.
+When observed, `session_launches` counts this session's CLI launches, including
+help and schema reads. `data` contains the owner answer or its display projection.
+For `network_use` and how Activity records permission, see
+[Workspace network and consent](privacy.md#workspace-network-and-consent).
+A refusal names the code, explanation and permitted continuation. Keep its
+references and follow that continuation.
+
+| Outcome | Exit | Meaning |
+| --- | ---: | --- |
+| `OK` | 0 | Read the returned status and result. |
+| `INVALID_INPUT` | 1 | Correct the named request or declaration. |
+| `REFUSED` | 2 | Read the allowed continuation or person decision. |
+| `PENDING` | 3 | Follow admitted work or its decision. |
+| `NO_HOST` | 4 | The Host did not answer. Follow the recovery named in the answer. If it offers a start and retry, use the named launcher and workspace. If it offers a Task read, inspect the work already sent. |
+
+Analyst and committee bundle READMEs use the verified command from the installation running the Host. The managed role's permission matches the bundle command.
+
+An accepted `bundle submit` exits `OK` (0). Its `task_lifecycle` and offered Task
+read report the review's continuing work; `--wait` can follow that Task.
+
+Declarations request installed owners. `@path` reads text, YAML or JSON according
+to the field's type; `@@` starts a literal `@`. Boolean values are `true` or
+`false`; repeated YAML keys and invalid Boolean values are refused. Existing
+output paths are protected, except a saved JSON/YAML refusal without an admitted
+Task: a retry replaces it and prints `output_note`. HTML is a report, not a
+continuation file.
+
+### Local Host HTTP refusals
+
+HTTP clients can send `Accept: application/problem+json` to receive registered
+refusals as [RFC 9457 problems](https://www.rfc-editor.org/rfc/rfc9457.html).
+The problem's numeric `status` matches the HTTP response. Its `category` and
+`reason` name the refusal, and `legacy_answer` contains the complete original
+answer, including its continuation. A refusal that already has an HTTP error
+status keeps that status. Requests without this opt-in, successful Task reads,
+and accepted cancellation requests use the ordinary JSON response.
+
+When the local Host reaches its application capacity, it refuses new ordinary
+requests with HTTP 503 and reason `local_web.ingress_full`. The request did
+not run. Retry after a current request finishes. Stop and cancel requests
+can still enter while the ordinary places are occupied.
+
+The Workbench opts in and uses the original refusal's wording and next steps.
+If a mutation is refused because its session is stale, the Workbench renews
+the session and asks you to confirm again before sending it.
+
+## Saved answers and live continuations
+
+`--output` saves the full owner answer as JSON or YAML in either view. Its fields
+are at the file's root: read `position`, not `data.position`.
+Compact output leads with `status`, `next_action` and `task_id`; the original
+fields remain in `data` and in the saved answer.
+`--save-declaration` writes an editable declaration. Compact view names omitted
+paths in `omitted_sections`; `--section <dotted-path>` selects one for display,
+while `--output` still saves the full answer. `--view full` preserves an ordinary
+answer's full body; Goal profiles keep a compact display and save their full body
+with `--output`.
+Long workflows announce request steps on stderr. Task waits report changes in
+`current_stage` without adding requests. First use keeps its step lines whole and
+names the review road and its continuation as soon as the road is known.
+Stdout remains one answer envelope.
+The compact update readback keeps the positive-position count, five largest
+holdings, dates and current review standing. Raw publications, history, HTML,
+labels and full position rows are named in `omitted_sections` for `--section`.
+A refusal's `error_info` keeps its category, reason and words in either bounded
+view; when its field violations do not all fit, the leading ones show whole and
+`field_violations_left` counts the rest and names their `--section` path.
+
+Read a saved full answer locally, without a workspace, session or Host:
+
+```powershell
+alphalattice answer show --file "<workspace>/output/<session>/answer.json" --list-sections
+alphalattice answer show --file "<workspace>/output/<session>/answer.json" --section position
+alphalattice answer show --file "<workspace>/output/<session>/answer.yaml" --section result.items.3:6
+```
+
+The snapshot is marked `HISTORICAL_SAVED_ANSWER_NOT_REVERIFIED` with its source
+file. It performs no fresh verification and never executes saved requests.
+Without a section option it returns the original under `answer`; either view
+prints the selected reading whole with references and declared units. A valid
+local read exits `OK`, including when the saved answer records refused or
+pending work.
+
+Its `--output` saves the full snapshot reading; `--format yaml` selects YAML.
+Input is the exporter's JSON-compatible tree, up to 4 MiB. Printed envelopes,
+compact displays, HTML, YAML aliases, cycles and non-finite numbers are invalid.
+Unknown section paths return `INVALID_INPUT` and available sections.
+
+For live continuation, `--from answer.json` repeats a saved read with its whole
+selection, including a day or page. An explicit non-target selection flag wins;
+a different Task or goal is refused. For a next operation, it takes the offered
+request, draft's plan or named Task. Explicit values fill open choices while
+bound fields stay fixed. `--list-next` lists actions; `--choices choices.yaml`
+supplies missing values. A printed template quotes each placeholder as one
+argument. Fill the named choices before running it, keeping each value as
+one argument. For a partly filled object, keep the fields shown and add the
+fields the template names.
+
+Compact view shortens issued references to twelve characters, resolved by the
+workspace. A tagged BLAKE3 reference keeps its `blake3:` prefix and twelve hex
+characters. Ambiguous or unknown references are refused with candidates.
+Authored identifiers, paths and commands stay whole. `--view full`, `--output`
+and `--from` retain whole references. Run returned PowerShell commands as printed,
+including quoting and the call operator; requests with double quotes use JSON
+through stdin to `request --file -`.
+
+When `goal submit` returns `INCOMPLETE`, read `missing` for the items to correct.
+If the outcome conflicts with the criteria, use the outcome the recorded answers
+require, or correct the criterion answers and cite why a criterion was unmet.
+The offered resubmission keeps the Goal and the evidence it already names.
+`goal show` returns the outcome recorded in the sealed submission. An unresolved
+Goal with no conclusion reports `QUESTION_OPEN`.
+
+On Claude Code, `data.native_observation` names a lead usage reading that could
+not be delivered. The Goal submission retains its own status and exit code.
+
+## Goal time profiles
+
+Use `goal profile <goal>` to read a goal's recorded timings and coverage.
+
+A Goal's profile reports recorded requests, Task stages, interval overlap and
+coverage gaps. Follow the Goal's profile read and use `--output` for the complete
+profile. Missing observations stay unobserved; unattributed elapsed time is not
+agent time, and incomplete clocks do not establish a critical path. The
+[0.2.3 release notes](release-notes.md#023) describe the scope of these diagnostics.
+Reads accept `summary`, `compact` and `full`. In the bounded views, `summary` and `compact`, a
+command's whole print, its progress lines and its envelope together, stays within 29,000 bytes
+(the answer within 12,000 for `strategy-book controls`, `research-update show` and
+`first-use prepare`):
+Progress past its share is reported in one `WITHHELD` line. First use counts omitted
+detail lines by kind in that line. The envelope keeps at least 6 KiB, with a
+`full_answer` pointer and `omitted_sections`
+naming each part of `data` it leaves out, read with `--section <path>` (`omitted_left`
+counts any more; `next_page` counts the offers left and gives the option that lists
+them). `--view full` prints the complete answer whole, past that bound; its stdout is
+deprecated in favour of the summary and a saved answer
+([0.2.4 notes](release-notes.md#024)).
+
+## Inspect and reclaim storage
+
+`alphalattice task show <task> --section storage` shows the data root's
+allocated bytes by category and how many bytes the current workspace can
+reclaim. It also reports which Task scratch directories the Host removed at
+startup and which it kept because it could not prove their ownership or removal. With
+`--wait`, storage is read from the answering Host when the follow ends within its
+wait budget. If the wait reaches its cap or loses the Host, read the storage
+section separately when the Host is available.
+
+Run `alphalattice storage reclaim` in a terminal to review the workspace's
+exact cleanup plan and confirm it once. In a non-interactive session, save the
+plan with `alphalattice storage reclaim --output "<workspace>/output/<session>/cleanup.json"`. After the
+person approves that plan, apply it with
+`alphalattice storage reclaim --confirm <plan-hash> --asked "QUESTION_AS_ASKED" --person-said "YES_AS_SAID"`
+using the full saved `plan_hash`, the question as asked, and the person's own
+words that answer that question. If the person has not answered that question,
+leave it open and ask it again. The Host checks that the plan is still eligible before removing
+anything. The answer's `deleted_paths` counts the paths removed. See [storage and workspace care](data-and-care.md#storage).
+
+## Dates and network permission
+
+```powershell
+alphalattice research-update plan --package <package> --date <date> --output "<workspace>/output/<session>/update-plan.json"
+```
+
+`--date` names the entry session for the positions, not the formation session or the last downloaded date. A non-refused plan answer carries `positions_for.trade_date`, `positions_for.as_of_session`, `positions_for.as_of_close_at` and its `reading`: positions entered at that session's open are decided at the preceding session's close. Without `--date`, the plan uses the next session after the latest completed formation close. Invalid or unavailable dates return their own refusal and offered way on; `--date` and `--through` cannot be combined.
+
+`alphalattice network show` reads the effective control. `alphalattice network set --enabled true` and `alphalattice network set --enabled false` change it under the person's decision or a valid first-use delegation. A person's setting wins over a delegation; the operator's offline switch and a research run's offline hold win over either.
+
+The first-use opening puts daily network access, who reads the Analyst bundles, and
+the daily committee choice in one `ask_now` list, with each question's `relay` first.
+The compact view gives the whole list priority over the continuation. If the list alone
+cannot fit, its marker names the saved answer or `--view full` to read the whole list.
+Make one native question call with a
+`questions` list built from each entry's `prompt` or `prompt_zh` for the person's language.
+Keep each question's `kind` and `relay` with the lead. Relay only the person's
+words that answer that question. If the person has not answered that question,
+leave it open and ask it again. For daily network access, yes uses
+`network set --enabled true` and `evidence-consent set --per-issuer 3`. No uses
+`network set --enabled false`. Both pass `--person-said` and
+`--question-code network.daily_updates`. Each offered question carries its `question_id`,
+and each relay names it with `--question-id`; a relay under a registered code without it is
+refused (`person_confirmation.question_id_required`). The Host admits the answer only to the
+question it issued in this session and still holds open, settles that question in the same
+step, and records the words you showed (`--asked`) beside the registered words. The first
+use's daily committee question stays open after that first use completes: the person's answer,
+given after its report and relayed from the same session without `--goal`, sets the
+workspace's committee setting once; an abandoned first use's question stays withdrawn. The daily
+network yes is one answer sent as two commands: its second command, with the same words,
+belongs to that answer and is admitted once. Any other answer to a question already answered,
+or one the Host never offered, is refused (`person_confirmation.question_answered`,
+`person_confirmation.question_not_issued`) and the setting keeps its value. The in-session Analyst option states
+the combined bundle size it can admit. An answered question drops out of the
+opening, and the review uses the recorded reading choice within its limits. `alphalattice evidence-consent show` reads the source budget; `alphalattice evidence-consent set --per-issuer 10` changes it with the required authority. Omitted `--documents` and `--bytes` retain the current total bounds; a wider budget needs the person's decision. See [network consent and revocation](privacy.md#workspace-network-and-consent).
+
+## The daily committee
+
+To declare capital for a book's liquidity read, run
+`alphalattice automation set --package <package> --capital-usd 1000000`.
+Use `--capital-usd 0` to clear it. `automation show` and Workbench Settings
+show the saved value. The committee uses it when a new floor opens to estimate
+trading days at 20% of causal average daily dollar volume over 20 sessions.
+The read names holdings without ADV20 and leaves earlier floors as recorded.
+
+The first-use opening includes the daily committee question. Use its printed relay, including after
+first use closes. On a yes, send
+`alphalattice committee daily --enabled true --person-said "Yes, convene it." --question-code committee.daily --question-id <id>`.
+Use the offered question ID and relay only the person's words that answer that question.
+If the person has not answered that question, leave it open and ask it again.
+On a no, set `--enabled false`. The setting applies to later dates. To change it, run
+`alphalattice committee ask-daily`, ask the person the returned question, and relay
+their new answer with the new question ID. A second answer to the old ID is refused.
+After its review publishes, first use follows `CONVENE_THE_COMMITTEE` and
+completes its goal after the floor closes. The report offers completion.
+
+On a later date, an existing floor continues to its report. With the Daily
+setting off and no floor, a published review offers `COMPLETE_THE_GOAL` when
+the Session has an open goal. Follow the goal read and include the portfolio
+manager's view in the final message. With no open goal, `GIVE_THE_PM_VIEW`
+delivers that view directly. While the setting is unanswered, the answer also
+offers the committee as optional. A person can ask to convene on a particular
+date with `alphalattice committee open --update <task>`.
+`alphalattice workspace show` reads the setting as `committee_daily`.
+
+## Installed capabilities
+
+Use the [plugin author guide](plugins.md) to scaffold with `plugin new`, check with `plugin verify`, then [enable the exact fingerprint and confirm the effects](plugins.md#enable-and-approve) for a custom factor.
+
+`alphalattice plugin list` lists each installed capability with its plugin, effect, state and input schema, read from its manifest; no plugin code runs. `alphalattice plugin run factor.session_dollar_volume --params @params.json` runs one capability and answers its receipt. The command also takes each string, integer, number or boolean parameter of the capability's input schema, or array of them, as an option of its own, which its `--help` lists; any other parameter goes in the `--params` object, inline JSON or `@` and a file. The Host refuses by name, before anything runs, a capability it does not list, parameters the schema refuses (a missing or mistyped one, or one it does not declare), a capability that writes the ledger, and workspace plugins. Workspace custom factors run through research after the person approves recording their results. The Workbench's Plugins page shows the same list and a run form made from the schema.
+
+## How a review's Analysts are read
+
+Start `strategy-book review` with a new or empty bundle directory. A call for a book and update an open road already reviews joins that road instead: the road keeps its own Analyst bundle folder, whatever `--dir` names, while a joined call's `--cro-dir` still sets or changes the CRO folder until the road takes it at its analyses step. Follow the checkpoint's `analyst_packs` and `cro_bundle` paths. When the recorded sources fall short and official acquisition requires consent, the review gives the consent step before it starts preparing.
+
+`strategy-book review` starts the Host's evidence-review road: the Host runs the book, the Evidence preparation, the Analysts' bundles, the filing of their answers, the CRO's bundle and the publication itself, and the call answers at the road's next checkpoint. A first use's road, which the Host starts on the activated book at its activation and hands the date's update once admitted, prepares the book's Evidence while the update runs or is held. Once the date's positions and Evidence are ready, the road offers the book and dated Analyst bundles together. It carries readings into the dated review where the same listings and filings are covered, and briefs any readings still needed before the CRO judges the dated positions. It reads only the book the strategy's activation names (`road.subject_not_activated` otherwise), and an issuer the date holds by a listing the book did not hold, or with a new filing, is read again whole, never carried in part. At `JUDGEMENT`, follow `checkpoint.next_action`. For `DISPATCH_ANALYSTS`, start one fresh Analyst per pack in `checkpoint.analyst_packs`, in order and with at most three active. Start the next Analyst as one finishes. Each reads its pack's bundles one after another, each whole, and submits each bundle's own answer. For `READ_EACH_BUNDLE_HERE`, read each whole bundle in this session and submit its answer by its route. For `DISPATCH_CRO`, start the CRO with `checkpoint.cro_bundle`. `PERSON_DECISION` gives the person a question. `ENDED` gives the published review with its `next_action` and `next_requests`, except an `ENDED` whose `outcome` is `REFUSED_AT_START`, which published nothing and offers only `replan` (below). When Evidence stops a book review, the command surfaces the owner's `status`, `failure_code` and any offered next step. The generic `road run` reports `REFUSED` and includes the owner's answer in `checkpoint`. A Task the road waits on that blocks, such as an Evidence install with no network, answers `REFUSED` at once with its `failure_code`; its `next_requests` name the step owed first, `network` to read how the person allows it, then the run, which tries the step once more. A Task the Host handed the road that was refused at its start for good, such as a first use's update whose plan the workspace moved past before it could start (`research_update.binding_changed`), ends the road `REFUSED_AT_START` with that `failure_code`: its `next_requests` offer only `replan`, which plans the update again, and the new update's review is a road of its own. Each reader's answer reaches the road as its route accepts it, so a `JUDGEMENT` answer's `next_requests` name its run request, `alphalattice road run --road-id <road> --road-checkpoint <n>`, which answers at the next checkpoint once the held question is settled or those answers are in. A road call waits only while the Host moves the road next; a run that names a checkpoint still waiting on the caller's own step answers `REFUSED` `road.caller_step_owed` with only the steps owed, each answer still missing as `answer_<n>`, sent from its folder. `strategy-book review --cro-dir`, on the call that starts the road or one that joins it, names the CRO's bundle folder until the road takes it at its analyses step; otherwise it goes beside the road's own bundle folder, the `--dir` of the call that started it, and once taken the road refuses another folder (`road.input_used`, whose `checkpoint` names the one used). An Analyst reading question advances after the offered relay is accepted. For other checkpoints, `--decision @<file>` records the decision supplied by the caller. The run reads in bounded requests through a Host restart up to `--max-wait`, and answers `STILL_RUNNING` only there. `alphalattice road propose` lists a road's steps, and `alphalattice road cancel <road>` ends a road and asks its running Task to stop at its safe point; finished steps stay for a later road. `review continue` sends the answers still owed from a road's folder, then continues the road. For a standalone collection in the selected workspace, it submits and follows the answers to their next step. Its `remaining_bundles` field counts Analyst bundles still offered. Before opening an answer, the CLI checks the selected workspace's sealed bundle binding or asks its Host to confirm the folder.
+
+When you move or copy a workspace with an open review, select that workspace and use the review folder at its new location. Preparing the same bundle again keeps its original reference. If the Host has already received the answer from one copy, it refuses a later submission from another copy and directs you to the first receipt.
+
+When an open road holds an update, `review continue` from an earlier review folder
+or a standalone bundle for that update offers the open road. With no holding road,
+it reads an ended road's terminal result. If that road published a review, the
+command reads that exact review and gives its next steps.
+
+The first-use batch shows the Analyst subagent bundle ceiling and the estimated reading time at that ceiling.
+A review that reaches `RELAY_FIRST_USE_ANSWERS` waits for the opening's answer.
+In-session reading fits up to 300,000 combined bytes. If the person chose it and
+their first-use review exceeds that size, give them the reason for the stop and
+keep their choice. A standalone review that needs a reading decision gives the
+bundle size and estimated minutes in `ask_now` (code `review.analyst_reads`).
+Above 300,000 bytes, such a review offers subagents.
+Use the offered `alphalattice analyst-reads set` command with the chosen `--mode`, the shown `--bundles` count and question (`--asked`), and `--question-code review.analyst_reads`. In `--person-said`, relay only the person's words that answer that question. If the person has not answered that question, leave it open and ask it again. Keep the offered `--question-id` and the exact question from the relay. When a summary reply accepts subagent consent for a review road, it gives the Analyst packs, their bundle list and the native invocation. Start the Analysts from that reply. If the dispatch list exceeds the summary bound, use `alphalattice answer show --file "<workspace>/output/<session>/answer.json" --section checkpoint.analyst_packs`. Replace the quoted example path with the actual path in `full_answer.file`. For in-session reading or a full reply, follow the road?s offered `road run` command or use `review continue` in the bundle directory. While a standalone choice is pending, the road keeps its question and relay command. Subagent consent covers the same review while both the bundle count and estimated reading time fit the issued limits. A different review or a change outside either limit comes with a new question that names what changed. `alphalattice analyst-reads show` reads the standing setting.
+
+## Waits, document limits and units
+
+`--wait` follows the named Task until completion, decision, deferral, incident or
+`--max-wait`, which leaves work running. Pending work exits `PENDING`;
+blocked or cancelled work exits `REFUSED`; completed non-refused work exits `OK`.
+A deferred Task offers its retry time and resume. If a follow loses a foreground
+Host, it ends with the current Task's read command. For a detached Host, the follow
+allows the launcher's ready window to reconnect. A shorter `--max-wait` still ends
+at its cap. If the reconnect window ends first, restart the Host as needed and run
+the offered command to read the same Task before resubmitting.
+
+`--request-timeout` bounds one HTTP exchange from connection through the reply.
+An interrupted exchange reports a recorded abort or memory stop for the Host
+it addressed. When the receipt cannot identify that Host, the
+answer marks delivery as uncertain. Read the offered Task or task list before
+resending work. Agent verbs spend their `--max-wait` allowance on each request,
+including the Activity read for `--notify codex-queue`.
+
+The agent verbs `first-use prepare` and `strategy build` follow each Task they start to
+its end; `strategy-book review`, `review continue` and `road run` wait for the review road's
+next checkpoint. On Claude Code, run a wait or an agent verb in the foreground with
+`--max-wait 540` (the Bash call's `timeout` at 600000) and act on its printed answer, which
+leads with its step. At the first-use cap, run the continuation the answer prints with its fresh
+`--output`. On Codex, the agent verbs accept
+`--notify codex-queue` to return at once while the Host keeps its notification; a notice
+names the continuation when the Task ends, needs a decision or is deferred, for `strategy
+build` also when its Risk study first offers the Strategy controls, and for the
+review road when it reaches its next checkpoint. The
+Host checks that its Codex home can read the thread before it registers the wake.
+If registration answers `local_client.codex_thread_not_found` or
+`local_client.codex_unreachable`, run `activity wait` in the foreground or start the
+Host from the thread's Codex home and register again. A delivery failure appears in
+Task activity and in `wake_delivery` on the thread's next request, with a Task read.
+Under an active Codex goal, wait inside the turn because the goal's next turn starts
+before a queued notice is taken.
+A `strategy build` continuation carries one `--study` for each study the build
+started. That field belongs to the continuation, never a choice to make. When the
+allowance ends after the build's result, the answer keeps the result and lists the
+studies whose outcome it did not read in `outcomes_unread`, each with its STATUS read.
+
+Before following a Task the client prints its id and executable `read`, ahead
+of stage progress. If the tool window ends, send that read to resume the wait.
+With structured `--output`, admission is saved first as `output_file` and replaced
+by the final answer; without it no file is saved. Save failure does not undo admission.
+Request documents are limited to
+128 KiB; `--from` reads up to 4 MiB. Document refusals name `document_location`
+and applicable size limits.
+
+Read Portfolio metrics with the unit declared for their `metric_units`
+path. Unknown sections list available paths. [Research flows](research-flows.md)
+explains result claims, and [Privacy](privacy.md) explains observed usage.
+
+`alphalattice session exporters --workspace W` prints native exporter settings for
+the running Host: Claude Code's project environment and Codex's user-config lines.
+Only on the person's yes, add `--configure-claude` to merge the environment into
+the admitted project's local Claude Code settings; other settings are retained.
+Codex's user config is always printed, never written. These settings contain the
+Host's local authentication token; keep them private and regenerate them after a
+Host restart. The endpoint accepts loopback exports only and removes prompt, tool
+and opt-in content before storage. `session bind --usage off` disables this
+Session's ingest and usage reading. Missing exports remain unmeasured.
+
+
+---
+
+📡 daily picks: [https://194-242-56-10.sslip.io/m/gh](https://194-242-56-10.sslip.io/m/gh)

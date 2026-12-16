@@ -1,0 +1,829 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""Provider boundary for the local pre-Factor Research playpen workflow.
+
+The interface returns provider-shaped observations only.  Sanitization,
+identity scope, persistence, action reconciliation, and snapshot admission stay
+with deterministic AlphaLattice-owned code.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+from functools import cache
+from importlib.metadata import PackageNotFoundError, version
+from itertools import pairwise, repeat
+from pathlib import Path
+from threading import Lock
+from types import SimpleNamespace
+from typing import Any, Protocol, runtime_checkable
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from alphalattice.capabilities.domain_contracts.spans import spanned
+from alphalattice.capabilities.domain_contracts.waits import pause
+from alphalattice.foundation.market_data_ops.sources.contracts import (
+    CorporateActionEvent,
+    ProviderAdjustedClosePoint,
+)
+from alphalattice.foundation.market_data_ops.sources.price_integrity import (
+    SplitAdjustedPriceIntegrityError,
+    split_adjusted_history_holds,
+    validate_split_adjusted_history,
+)
+from alphalattice.kernel.egress import EgressRefusal, HttpSource, require_network, yahoo_session
+from alphalattice.kernel.identity import canonical_hash
+
+YFINANCE_PRICE_POLICY: Mapping[str, object] = {
+    "actions": True,
+    "auto_adjust": False,
+    "repair": True,
+    "split_integrity": "action-aligned-open-ratio-and-unexplained-fivefold-discontinuity",
+}
+YFINANCE_PRICE_POLICY_HASH = canonical_hash(YFINANCE_PRICE_POLICY)
+
+
+DEFERRED_PROVIDER_CODES = (
+    "data.rate_limited",
+    "data.provider_session_unstable",
+    "data.provider_timeout",
+)
+"""Transport refusals still retryable at settlement, in first-use reporting order."""
+
+
+class ProviderFetchError(RuntimeError):
+    """A safe provider observation that can be grouped or remediated by the host."""
+
+    def __init__(self, code: str, detail: str, *, retryable: bool) -> None:
+        """Record a stable failure code and whether the host may retry.
+
+        Args:
+            code: Machine-readable provider failure code.
+            detail: Safe explanation of the provider observation.
+            retryable: Whether another attempt may resolve the failure.
+
+        """
+        super().__init__(detail)
+        self.code = code
+        self.retryable = retryable
+
+    def backed_off(
+        self, attempt: int, attempts: int, sleep: Callable[[float], object] = pause
+    ) -> ProviderFetchError:
+        """This failure of attempt `attempt` of `attempts`, after the wait its retry owes: a rate
+        limit waits `RATE_LIMIT_BACKOFF_SECONDS`, doubling up to `RATE_LIMIT_BACKOFF_CAP_SECONDS`,
+        so a retry never asks a provider that refused for load again at once. Any other failure,
+        and a last attempt, waits for nothing."""
+        if self.code == "data.rate_limited" and attempt < attempts:
+            sleep(
+                min(RATE_LIMIT_BACKOFF_CAP_SECONDS, RATE_LIMIT_BACKOFF_SECONDS * 2 ** (attempt - 1))
+            )
+        return self
+
+
+class ConflictingSessionRowsError(ProviderFetchError):
+    """Safe diagnostics for a rejected daily chart, without the provider's row values."""
+
+    def __init__(self, symbol: str, session: date, fields: Sequence[str]) -> None:
+        """Name the rejected session and the fields whose observed values disagree."""
+        super().__init__(
+            "data.conflicting_session_rows",
+            f"Yahoo returned conflicting rows for {symbol} on {session.isoformat()}: "
+            + ", ".join(fields),
+            retryable=True,
+        )
+
+
+RATE_LIMIT_BACKOFF_SECONDS = 2.0
+"""The first wait after a rate-limited attempt; each later one doubles it."""
+RATE_LIMIT_BACKOFF_CAP_SECONDS = 30.0
+"""The longest wait between two attempts; a longer refusal is the caller's deferral's to wait."""
+
+
+class MarketDataProvider(Protocol):
+    """Minimal provider capability needed by the deterministic data operation."""
+
+    name: str
+
+    def fetch_daily(
+        self, symbols: Sequence[str], *, start: date, end: date
+    ) -> Mapping[str, Sequence[Mapping[str, object]]]:
+        """Fetch provider-shaped daily rows for the requested symbols and dates."""
+        ...
+
+    def fetch_action_history(
+        self, *, listing_id: str, provider_symbol: str, start: date, end: date
+    ) -> Sequence[CorporateActionEvent]:
+        """Fetch the provider's corporate actions over a bounded date range."""
+        ...
+
+    def fetch_adjusted_close_history(
+        self, *, listing_id: str, provider_symbol: str, start: date, end: date
+    ) -> Sequence[ProviderAdjustedClosePoint]:
+        """Fetch adjusted closes for diagnostics outside the raw-bar identity."""
+        ...
+
+
+@dataclass(frozen=True)
+class HydrationEvidence:
+    """One bounded history response split into governed evidence surfaces.
+
+    Adjusted closes remain ephemeral diagnostic input.  They are never part of
+    the canonical raw-bar payload or its revision identity.
+    """
+
+    daily_rows: tuple[Mapping[str, object], ...]
+    actions: tuple[CorporateActionEvent, ...]
+    adjusted_closes: tuple[ProviderAdjustedClosePoint, ...]
+    repaired_sessions: tuple[date, ...] = ()
+    provider_policy_hash: str | None = None
+
+
+@runtime_checkable
+class HistoricalHydrationProvider(Protocol):
+    """Optional single-response history capability used by full onboarding."""
+
+    name: str
+
+    def fetch_hydration(
+        self,
+        *,
+        listing_id: str,
+        provider_symbol: str,
+        start: date,
+        end: date,
+    ) -> HydrationEvidence:
+        """Fetch one bounded response with bars, actions, and diagnostics."""
+        ...
+
+
+@dataclass(frozen=True)
+class SectorObservation:
+    """A current-provider classification, deliberately not a historical taxonomy."""
+
+    provider: str
+    provider_symbol: str
+    sector_name: str
+    sector_key: str | None
+    payload_hash: str
+
+
+class SectorReferenceProvider(Protocol):
+    """Optional, rate-governed sector capability separate from price retrieval."""
+
+    name: str
+
+    def fetch_current_sector(self, *, provider_symbol: str) -> SectorObservation:
+        """Fetch the provider's current sector label for one symbol."""
+        ...
+
+
+def _plain_number(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _plain_numbers(values: Any) -> tuple[list[float | None], Any]:
+    """`_plain_number` of each value, and the same values as float64 with NaN for None.
+
+    A numeric column converts as one array, which gives each value the same double `float()`
+    gives it; any other column keeps the scalar rule."""
+    array = np.asarray(values)
+    if array.dtype.kind in "biuf":
+        numbers = array.astype(np.float64)
+        finite = np.isfinite(numbers)
+        plain = numbers.tolist()
+        if not finite.all():
+            numbers[~finite] = np.nan
+            plain = [
+                value if keep else None for value, keep in zip(plain, finite.tolist(), strict=True)
+            ]
+        return plain, numbers
+    plain = [_plain_number(value) for value in values]
+    return plain, np.array([np.nan if value is None else value for value in plain], np.float64)
+
+
+def _error(exc: Exception) -> ProviderFetchError:
+    detail = str(exc).strip()
+    if isinstance(exc, EgressRefusal):
+        return ProviderFetchError(exc.failure_code, detail, retryable=False)
+    normalized = detail.casefold()
+    if isinstance(exc, TimeoutError) or "timeout" in normalized or "timed out" in normalized:
+        return ProviderFetchError(
+            "data.provider_timeout", detail or type(exc).__name__, retryable=True
+        )
+    if "429" in normalized or "rate limit" in normalized:
+        return ProviderFetchError("data.rate_limited", detail or type(exc).__name__, retryable=True)
+    if "curl" in normalized and any(
+        marker in normalized
+        for marker in ("already in use", "bad handle", "multi handle", "session")
+    ):
+        return ProviderFetchError(
+            "data.provider_session_unstable",
+            detail or type(exc).__name__,
+            retryable=True,
+        )
+    if "database is locked" in normalized:
+        # yfinance 1.5.1 lazily creates process-global Peewee cache tables.
+        # A first-use race is transport infrastructure instability, not a
+        # permanent per-listing data failure.
+        return ProviderFetchError(
+            "data.provider_session_unstable",
+            detail or type(exc).__name__,
+            retryable=True,
+        )
+    return ProviderFetchError(
+        "data.provider_fetch_failed", detail or type(exc).__name__, retryable=False
+    )
+
+
+_CHART_EPOCH = datetime.fromtimestamp(0, tz=UTC)
+_YAHOO_DST_MIDNIGHT_HOUR = 22
+
+
+def _chart_session(stamp: int, timezone: ZoneInfo) -> date:
+    local_time = (_CHART_EPOCH + timedelta(seconds=stamp)).astimezone(timezone)
+    session = local_time.date()
+    # Match yfinance's daily normalization of Yahoo's DST-shifted midnight stamps.
+    if local_time.minute == 0 and local_time.hour >= _YAHOO_DST_MIDNIGHT_HOUR:
+        return session + timedelta(days=1)
+    return session
+
+
+def _same_chart_value(left: Any, right: Any) -> bool:
+    return left == right or (
+        isinstance(left, float)
+        and isinstance(right, float)
+        and math.isnan(left)
+        and math.isnan(right)
+    )
+
+
+def _reject_conflicting_daily_rows(document: Any, symbol: str) -> None:
+    """Check quote values before yfinance merges observations with the same session date."""
+    try:
+        chart = document["chart"]["result"][0]
+        stamps = chart["timestamp"]
+        if not stamps:
+            return
+        timezone = ZoneInfo(chart["meta"]["exchangeTimezoneName"])
+        indicators = chart["indicators"]
+        quote = indicators["quote"][0]
+        columns = {name: quote[name] for name in ("close", "high", "low", "open", "volume")}
+        if "adjclose" in indicators:
+            columns["adjclose"] = indicators["adjclose"][0]["adjclose"]
+        by_session: dict[date, int] = {}
+        for position, stamp in enumerate(stamps):
+            session = _chart_session(stamp, timezone)
+            first = by_session.setdefault(session, position)
+            if first == position:
+                continue
+            differing = sorted(
+                name
+                for name, column in columns.items()
+                if not _same_chart_value(column[first], column[position])
+            )
+            if differing:
+                raise ConflictingSessionRowsError(symbol, session, differing)
+    except (
+        IndexError,
+        KeyError,
+        OSError,
+        OverflowError,
+        TypeError,
+        ValueError,
+    ):
+        # Let the library handle missing or malformed chart metadata and array shapes as before.
+        return
+
+
+@dataclass(frozen=True)
+class _DailyChartResponse:
+    response: Any
+    verify: Callable[[Any], None]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.response, name)
+
+    def json(self) -> Any:
+        document = self.response.json()
+        self.verify(document)
+        return document
+
+
+_ACTION_COLUMNS = ("Stock Splits", "Dividends", "Capital Gains")
+_DAILY_COLUMNS = ("Open", "High", "Low", "Close", "Volume", *_ACTION_COLUMNS)
+
+
+@dataclass(frozen=True, slots=True)
+class _HistoryColumns:
+    """Borrow the finished history's dates and the columns its projections need."""
+
+    dates: Sequence[date]
+    values: Mapping[str, Sequence[object]]
+    _numbers: dict[str, tuple[list[float | None], Any]] = field(default_factory=dict)
+
+    @classmethod
+    def read(cls, frame: Any, names: Sequence[str]) -> _HistoryColumns:
+        """Read each present column into its array once without coercing neighboring columns."""
+        return cls(
+            frame.index.date,
+            {name: frame[name].to_numpy(copy=False) for name in names if name in frame},
+        )
+
+    def numbers(self, name: str) -> tuple[list[float | None], Any]:
+        """A column's plain numbers and their float64 array, each converted once; an absent
+        column is missing values."""
+        if name not in self._numbers:
+            values = self.values.get(name)
+            self._numbers[name] = (
+                ([None] * len(self.dates), np.full(len(self.dates), np.nan))
+                if values is None
+                else _plain_numbers(values)
+            )
+        return self._numbers[name]
+
+    def rows(self, *names: str) -> Iterator[tuple[Any, ...]]:
+        """Align requested columns to the dates, treating an absent column as missing values."""
+        values = (
+            self.values[name] if name in self.values else repeat(None, len(self.dates))
+            for name in names
+        )
+        return zip(self.dates, *values, strict=True)
+
+
+@dataclass
+class YFinanceMarketDataProvider:
+    """Explicit yfinance adapter with per-symbol evidence and host-owned concurrency."""
+
+    cache_root: Path
+    name: str = "yfinance"
+    _runtime_module: Any = field(default=None, init=False, repr=False)
+    _session: Any = field(default=None, init=False, repr=False)
+    _initialization_lock: Lock = field(default_factory=Lock, init=False, repr=False)
+
+    @contextmanager
+    def _ticker(self, yf: Any, symbol: str) -> Iterator[Any]:
+        """Coalesce native GETs and check daily chart bodies before normalization."""
+        require_network(HttpSource.YAHOO_FINANCE)
+        ticker = yf.Ticker(symbol, session=self._session)
+        native_get = ticker._data.get
+        refusal: ProviderFetchError | None = None
+
+        def verify(document: Any) -> None:
+            nonlocal refusal
+            try:
+                _reject_conflicting_daily_rows(document, symbol)
+            except ProviderFetchError as error:
+                refusal = error
+                raise
+
+        def checked_get(url: str, params: Any = None, **options: Any) -> Any:
+            response = native_get(url, params=params, **options)
+            # The one-day timezone probe reads metadata only. Repair can request intraday bars.
+            if (
+                "/v8/finance/chart/" in url
+                and params is not None
+                and params.get("interval") == "1d"
+                and params.get("range") != "1d"
+            ):
+                return _DailyChartResponse(response, verify)
+            return response
+
+        get = yf.data.lru_cache_freezeargs(cache(checked_get))
+        ticker._data = SimpleNamespace(get=get, cache_get=get)
+        try:
+            yield ticker
+        finally:
+            # yfinance can suppress its history exception when reading the actions property.
+            if refusal is not None:
+                raise refusal
+
+    def execution_identity(self) -> Mapping[str, object]:
+        """Return the exact provider behavior that can change stored observations."""
+        try:
+            package_version = version("yfinance")
+        except PackageNotFoundError:  # pragma: no cover - diagnosed before provider use
+            package_version = "unavailable"
+        return {
+            "provider": self.name,
+            "adapter": f"{type(self).__module__}.{type(self).__qualname__}",
+            "package": "yfinance",
+            "package_version": package_version,
+            "price_policy_hash": YFINANCE_PRICE_POLICY_HASH,
+        }
+
+    def _module(self) -> Any:
+        if self._runtime_module is not None:
+            return self._runtime_module
+        with self._initialization_lock:
+            if self._runtime_module is not None:
+                return self._runtime_module
+            try:
+                import yfinance as yf
+            except ImportError as exc:  # pragma: no cover - environment diagnosis
+                raise ProviderFetchError(
+                    "data.provider_unavailable",
+                    "yfinance is not installed in the selected Python environment",
+                    retryable=False,
+                ) from exc
+            self.cache_root.mkdir(parents=True, exist_ok=True)
+            try:
+                yf.cache.set_cache_location(str(self.cache_root))
+                # Exact-version yfinance source shows that timezone, cookie,
+                # and ISIN caches each lazily run SQLite DDL.  Initialize them
+                # once under the provider lock before host workers fan out.
+                for getter_name in (
+                    "get_tz_cache",
+                    "get_cookie_cache",
+                    "get_isin_cache",
+                ):
+                    getattr(yf.cache, getter_name)().initialise()
+            except Exception as exc:
+                raise _error(exc) from exc
+            self._session = yahoo_session(yf._http.new_session)
+            self._runtime_module = yf
+            return yf
+
+    def _daily_history(self, yf: Any, symbol: str, start: date, end: date) -> Any:
+        with self._ticker(yf, symbol) as ticker:
+            return ticker.history(
+                start=start.isoformat(),
+                end=(end + timedelta(days=1)).isoformat(),
+                auto_adjust=False,
+                actions=True,
+                repair=True,
+                raise_errors=True,
+            )
+
+    @spanned("network", "yfinance_daily")
+    def fetch_daily(
+        self, symbols: Sequence[str], *, start: date, end: date
+    ) -> Mapping[str, Sequence[Mapping[str, object]]]:
+        """Fetch split-repaired daily history for each requested symbol.
+
+        Raises:
+            ValueError: The requested date range is reversed.
+            ProviderFetchError: A provider response is missing or invalid.
+
+        """
+        if start > end:
+            raise ValueError("daily provider range start is after end")
+        yf = self._module()
+        payload: dict[str, Sequence[Mapping[str, object]]] = {}
+        for symbol in symbols:
+            try:
+                frame = self._daily_history(yf, symbol, start, end)
+            except ProviderFetchError:
+                raise
+            except Exception as exc:
+                raise _error(exc) from exc
+            if frame.empty:
+                raise ProviderFetchError(
+                    "data.empty_payload",
+                    f"yfinance returned no daily rows for {symbol}",
+                    retryable=False,
+                )
+            payload[symbol] = self._checked_daily_rows(
+                _HistoryColumns.read(frame, _DAILY_COLUMNS), symbol=symbol, start=start, end=end
+            )
+        return payload
+
+    @spanned("network", "yfinance_hydration")
+    def fetch_hydration(
+        self,
+        *,
+        listing_id: str,
+        provider_symbol: str,
+        start: date,
+        end: date,
+    ) -> HydrationEvidence:
+        """Fetch raw, actions, and adjusted-close diagnostics from one chart response."""
+        if start > end:
+            raise ValueError("hydration provider range start is after end")
+        yf = self._module()
+        try:
+            frame = self._daily_history(yf, provider_symbol, start, end)
+        except ProviderFetchError:
+            raise
+        except Exception as exc:
+            raise _error(exc) from exc
+        if frame.empty:
+            raise ProviderFetchError(
+                "data.empty_payload",
+                f"yfinance returned no hydration rows for {provider_symbol}",
+                retryable=False,
+            )
+        if "Adj Close" not in frame:
+            raise ProviderFetchError(
+                "data.adjusted_close_unavailable",
+                f"yfinance returned no adjusted-close history for {provider_symbol}",
+                retryable=False,
+            )
+        columns = _HistoryColumns.read(frame, (*_DAILY_COLUMNS, "Adj Close", "Repaired?"))
+        daily_rows = self._checked_daily_rows(columns, symbol=provider_symbol, start=start, end=end)
+        return HydrationEvidence(
+            daily_rows=daily_rows,
+            actions=self._actions_from_columns(
+                columns,
+                listing_id=listing_id,
+                provider_symbol=provider_symbol,
+                start=start,
+                end=end,
+            ),
+            adjusted_closes=self._adjusted_closes_from_columns(
+                columns,
+                listing_id=listing_id,
+                provider_symbol=provider_symbol,
+                start=start,
+                end=end,
+            ),
+            repaired_sessions=self._repaired_sessions_from_columns(
+                columns,
+                start=start,
+                end=end,
+            ),
+            provider_policy_hash=YFINANCE_PRICE_POLICY_HASH,
+        )
+
+    @spanned("network", "yfinance_adjusted_closes")
+    def fetch_adjusted_close_history(
+        self, *, listing_id: str, provider_symbol: str, start: date, end: date
+    ) -> Sequence[ProviderAdjustedClosePoint]:
+        """Fetch the provider's full adjusted-close view for one audit only.
+
+        The returned series is intentionally not staged into canonical bars:
+        Yahoo can recalculate its entire historical adjustment view after a
+        later dividend or correction.
+        """
+        if start > end:
+            raise ValueError("adjusted-close provider range start is after end")
+        yf = self._module()
+        try:
+            frame = self._daily_history(yf, provider_symbol, start, end)
+        except ProviderFetchError:
+            raise
+        except Exception as exc:
+            raise _error(exc) from exc
+        if frame.empty or "Adj Close" not in frame:
+            raise ProviderFetchError(
+                "data.adjusted_close_unavailable",
+                f"yfinance returned no adjusted-close history for {provider_symbol}",
+                retryable=False,
+            )
+        return self._adjusted_closes_from_columns(
+            _HistoryColumns.read(frame, ("Adj Close",)),
+            listing_id=listing_id,
+            provider_symbol=provider_symbol,
+            start=start,
+            end=end,
+        )
+
+    def _adjusted_closes_from_columns(
+        self,
+        columns: _HistoryColumns,
+        *,
+        listing_id: str,
+        provider_symbol: str,
+        start: date,
+        end: date,
+    ) -> tuple[ProviderAdjustedClosePoint, ...]:
+        points: list[ProviderAdjustedClosePoint] = []
+        adjusted, _ = columns.numbers("Adj Close")
+        for session_date, adjusted_close in zip(columns.dates, adjusted, strict=True):
+            if not start <= session_date <= end:
+                continue
+            if adjusted_close is None or adjusted_close <= 0:
+                raise ProviderFetchError(
+                    "data.invalid_adjusted_close_payload",
+                    "yfinance returned an invalid adjusted close for "
+                    f"{provider_symbol} on {session_date.isoformat()}",
+                    retryable=False,
+                )
+            points.append(
+                ProviderAdjustedClosePoint(
+                    listing_id=listing_id,
+                    provider=self.name,
+                    session_date=session_date,
+                    adjusted_close=adjusted_close,
+                )
+            )
+        return tuple(points)
+
+    @spanned("network", "yfinance_actions")
+    def fetch_action_history(
+        self, *, listing_id: str, provider_symbol: str, start: date, end: date
+    ) -> Sequence[CorporateActionEvent]:
+        """Fetch corporate actions for one listing in the bounded date range.
+
+        Raises:
+            ValueError: The requested date range is reversed.
+            ProviderFetchError: The provider request fails.
+
+        """
+        if start > end:
+            raise ValueError("action provider range start is after end")
+        yf = self._module()
+        try:
+            with self._ticker(yf, provider_symbol) as ticker:
+                frame = ticker.actions
+        except ProviderFetchError:
+            raise
+        except Exception as exc:
+            raise _error(exc) from exc
+        if frame is None or frame.empty:
+            return ()
+        return self._actions_from_columns(
+            _HistoryColumns.read(frame, _ACTION_COLUMNS),
+            listing_id=listing_id,
+            provider_symbol=provider_symbol,
+            start=start,
+            end=end,
+        )
+
+    def _checked_daily_rows(
+        self, columns: _HistoryColumns, *, symbol: str, start: date, end: date
+    ) -> tuple[Mapping[str, object], ...]:
+        """The window's daily rows, each value converted once, refused while a split-sized open
+        discontinuity remains: the columnar check reads the same converted columns, and only a
+        history it does not accept goes through the row check for its refusal."""
+        dates = columns.dates
+        kept = [index for index, session_date in enumerate(dates) if start <= session_date <= end]
+        (
+            (opens, open_array),
+            (high, _),
+            (low, _),
+            (close, _),
+            (volume, _),
+            (splits, split_array),
+            (dividends, dividend_array),
+            (gains, gain_array),
+        ) = (columns.numbers(name) for name in _DAILY_COLUMNS)
+        rows = tuple(
+            {
+                "session_date": dates[index].isoformat(),
+                "open": opens[index],
+                "high": high[index],
+                "low": low[index],
+                "close": close[index],
+                "volume": volume[index],
+                "split_ratio": splits[index],
+                "cash_dividend": dividends[index],
+                "capital_gain": gains[index],
+            }
+            for index in kept
+        )
+        window = np.asarray(kept, np.intp)
+        window_opens = open_array[window]
+        cash = np.zeros(len(window), bool)
+        for values in (dividend_array[window], gain_array[window]):
+            cash |= ~np.isnan(values) & (values != 0.0)
+        if not (
+            all(dates[prior] < dates[current] for prior, current in pairwise(kept))
+            and np.isfinite(window_opens).all()
+            and (window_opens > 0.0).all()
+            and split_adjusted_history_holds(window_opens, split_array[window], cash)
+        ):
+            self._validate_price_history(rows, symbol=symbol)
+        return rows
+
+    @staticmethod
+    def _validate_price_history(rows: Sequence[Mapping[str, object]], *, symbol: str) -> None:
+        try:
+            validate_split_adjusted_history(rows, symbol=symbol)
+        except SplitAdjustedPriceIntegrityError as exc:
+            raise ProviderFetchError(exc.code, str(exc), retryable=False) from exc
+
+    @staticmethod
+    def _repaired_sessions_from_columns(
+        columns: _HistoryColumns,
+        *,
+        start: date,
+        end: date,
+    ) -> tuple[date, ...]:
+        if "Repaired?" not in columns.values:
+            return ()
+        return tuple(
+            session_date
+            for session_date, value in columns.rows("Repaired?")
+            if start <= session_date <= end and bool(value)
+        )
+
+    def _actions_from_columns(
+        self,
+        columns: _HistoryColumns,
+        *,
+        listing_id: str,
+        provider_symbol: str,
+        start: date,
+        end: date,
+    ) -> tuple[CorporateActionEvent, ...]:
+        events: list[CorporateActionEvent] = []
+        splits, dividends, gains = (columns.numbers(name)[0] for name in _ACTION_COLUMNS)
+        for effective_date, split, dividend, capital_gain in zip(
+            columns.dates, splits, dividends, gains, strict=True
+        ):
+            if not start <= effective_date <= end:
+                continue
+            if split not in (None, 0.0, 1.0):
+                if split <= 0:
+                    raise ProviderFetchError(
+                        "data.invalid_action_payload",
+                        f"yfinance returned an invalid split for {provider_symbol}",
+                        retryable=False,
+                    )
+                events.append(
+                    CorporateActionEvent(
+                        listing_id,
+                        self.name,
+                        effective_date,
+                        "SPLIT",
+                        new_shares_per_old_share=split,
+                    )
+                )
+            if dividend not in (None, 0.0):
+                if dividend < 0:
+                    raise ProviderFetchError(
+                        "data.invalid_action_payload",
+                        f"yfinance returned a negative dividend for {provider_symbol}",
+                        retryable=False,
+                    )
+                events.append(
+                    CorporateActionEvent(
+                        listing_id,
+                        self.name,
+                        effective_date,
+                        "CASH_DIVIDEND",
+                        cash_amount=dividend,
+                    )
+                )
+            if capital_gain not in (None, 0.0):
+                if capital_gain < 0:
+                    raise ProviderFetchError(
+                        "data.invalid_action_payload",
+                        f"yfinance returned a negative capital gain for {provider_symbol}",
+                        retryable=False,
+                    )
+                events.append(
+                    CorporateActionEvent(
+                        listing_id,
+                        self.name,
+                        effective_date,
+                        "CAPITAL_GAIN",
+                        cash_amount=capital_gain,
+                    )
+                )
+        return tuple(events)
+
+    @spanned("network", "yfinance_sector")
+    def fetch_current_sector(self, *, provider_symbol: str) -> SectorObservation:
+        """Read Yahoo's current sector label without calling it GICS or PIT truth."""
+        yf = self._module()
+        try:
+            payload = yf.Ticker(provider_symbol, session=self._session).get_info()
+        except Exception as exc:
+            raise _error(exc) from exc
+        if not isinstance(payload, Mapping):
+            raise ProviderFetchError(
+                "sector.invalid_payload",
+                f"yfinance returned no info object for {provider_symbol}",
+                retryable=False,
+            )
+        sector = payload.get("sector")
+        if not isinstance(sector, str) or not sector.strip():
+            raise ProviderFetchError(
+                "sector.missing_current_sector",
+                f"yfinance returned no current sector for {provider_symbol}",
+                retryable=False,
+            )
+        sector_key = payload.get("sectorKey")
+        normalized = {
+            "sector": sector.strip(),
+            "sectorKey": sector_key.strip() if isinstance(sector_key, str) else None,
+        }
+
+        return SectorObservation(
+            provider=self.name,
+            provider_symbol=provider_symbol,
+            sector_name=normalized["sector"],
+            sector_key=normalized["sectorKey"],
+            payload_hash=canonical_hash(normalized),
+        )
+
+
+def market_provider(
+    workspace: Path, source: str, provider: MarketDataProvider | None = None
+) -> MarketDataProvider:
+    """Compose the declared source profile while retaining an explicitly supplied provider."""
+    if provider is not None:
+        return provider
+    return {"yfinance": YFinanceMarketDataProvider}[source](workspace / "yfinance-cache")

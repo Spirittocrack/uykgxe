@@ -1,0 +1,1133 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+"""Source-bound reading context for a saved canonical Portfolio, never execution."""
+
+from __future__ import annotations
+
+import json
+from bisect import bisect_left
+from collections.abc import Callable, Mapping
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any, Literal, cast
+from uuid import UUID
+
+import numpy as np
+from numpy.typing import NDArray
+
+from alphalattice.capabilities.domain_contracts.bounded_memo import BoundedMemo
+from alphalattice.capabilities.domain_contracts.identity import canonical_hash
+from alphalattice.capabilities.portfolio_backtesting.active_metrics import (
+    TRADING_SESSIONS_PER_YEAR,
+)
+from alphalattice.capabilities.portfolio_backtesting.contracts import PortfolioPerSideCostAssumption
+from alphalattice.control.product_host.composition.committee_materials import holdings
+from alphalattice.control.product_host.composition.decision_advancement import (
+    DecisionAdvancementPlan,
+)
+from alphalattice.control.product_host.composition.portfolio_updates import (
+    TASK_KIND as PORTFOLIO_UPDATE_TASK_KIND,
+)
+from alphalattice.control.product_host.composition.research_workspace import (
+    ResearchWorkspaceManifest,
+    read_research_workspace_manifest,
+)
+from alphalattice.control.product_host.research_authoring.execution import (
+    _sector_by_listing_id,
+)
+from alphalattice.control.product_host.research_authoring.factor_inputs import (
+    confined,
+    factor_input_paths,
+    read_factor_bundle,
+)
+from alphalattice.control.product_host.research_authoring.timing import binding_temporal_scope
+from alphalattice.control.workspace_runtime.artifacts import ArtifactResolver
+from alphalattice.control.workspace_runtime.content_store import verified_model_read_scope
+from alphalattice.foundation.causal_outcomes.execution.readers import planned_local_qa_schedule
+from alphalattice.foundation.feature_engine.panels.closure_artifacts import (
+    PanelClosureArtifactStore,
+)
+from alphalattice.foundation.feature_engine.panels.closure_contracts import SectorRevisionMap
+from alphalattice.foundation.feature_engine.panels.feature_closure_ledger import (
+    sector_history_as_of,
+)
+from alphalattice.foundation.feature_engine.panels.sector_classification import named
+from alphalattice.foundation.market_data_ops.storage.duckdb import MarketDataRepository
+from alphalattice.interface.local_application.activity import refusal_code, returned_status
+from alphalattice.interface.local_application.failure_codes import (
+    FAILURE_DETAIL_WITHHELD,
+    owner_failure_code,
+    public_failure,
+    safe_failure_code,
+)
+from alphalattice.interface.local_application.portfolio_research import (
+    OperationCaller,
+    PortfolioResearchOperationRequest,
+)
+from alphalattice.interface.local_application.web import LocalWebError
+from alphalattice.interface.local_application.workbench_projection import (
+    forward_holdings_view,
+    portfolio_view,
+)
+from alphalattice.investment.alpha_research.scores.model_renewal import (
+    verified_lifecycle_admissions,
+)
+from alphalattice.investment.portfolio_strategy_lab.application import decision_updates
+from alphalattice.investment.portfolio_strategy_lab.application.contracts import (
+    PortfolioExecutionProgram,
+)
+from alphalattice.investment.portfolio_strategy_lab.application.decision_updates import (
+    PortfolioUpdatePositions,
+    PortfolioUpdatePublication,
+    portfolio_update_positions,
+)
+from alphalattice.investment.portfolio_strategy_lab.application.resolution import (
+    _risk_surface,
+    _sector_map,
+)
+from alphalattice.investment.portfolio_strategy_lab.application.strategy_package import (
+    FrozenStrategyPackage,
+    recipe_hashes_match,
+)
+from alphalattice.investment.portfolio_strategy_lab.policies.installed_strategies import (
+    FROZEN_RESEARCH_BOOK_RECIPES,
+)
+from alphalattice.investment.portfolio_strategy_lab.policies.lifecycle_research import (
+    ARTIFACT_KEY,
+    CATEGORY,
+    LifecyclePortfolioAuthority,
+)
+from alphalattice.investment.portfolio_strategy_lab.publication.artifacts import (
+    PortfolioResearchArtifactStore,
+)
+from alphalattice.investment.portfolio_strategy_lab.reporting.static import (
+    PortfolioReportContext,
+    format_book_weight,
+    position_row_groups,
+)
+from alphalattice.investment.risk_research.contracts import CausalRiskReturnSurface
+from alphalattice.investment.risk_research.surfaces.factors import catalog_factor_surfaces
+from alphalattice.investment.risk_research.surfaces.producer import (
+    RiskDecompositionInputs,
+    RiskSurfaceProducer,
+)
+from alphalattice.investment.risk_research.surfaces.returns import (
+    CausalRiskReturnReader,
+    RiskReturnArtifactStore,
+    RiskReturnSurfaceError,
+    listing_returns,
+    listing_sources,
+)
+from alphalattice.kernel.identity import blake3_from_filename, change_xxh3_128_hex
+from alphalattice.oversight.chief_risk_officer.decision.book_evidence import BookSelector
+
+from .research_experiments import review_requests
+from .strategy_activation import position_basis
+
+
+def position_rows(
+    body: dict[str, object],
+    *,
+    holding_road: dict[str, str] | None = None,
+    review: Callable[[BookSelector], dict[str, object]] | None = None,
+    risk: Callable[[dict[str, object], PortfolioUpdatePositions], dict[str, Any]] | None = None,
+    now: datetime | None = None,
+    before: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """Project dated position rows and review standing from the verified publication; `before`
+    takes each listing's share before the date, printed as its share now is."""
+    raw = body.get("publication")
+    if isinstance(raw, dict):
+        value = PortfolioUpdatePublication.model_validate(raw)
+        history = tuple(
+            PortfolioUpdatePublication.model_validate(v)
+            for v in cast(list[object], body.get("history", []))
+        )
+        positions = portfolio_update_positions(value, history)
+        body["schedule"] = positions.schedule.model_dump(mode="json")
+        labels = cast(dict[str, str], body["listing_labels"])
+        groups: dict[str, list[dict[str, Any]]] = position_row_groups(
+            positions,
+            labels,
+            basis=position_basis(positions.basis, positions.schedule.entry_open_at, now),
+        )
+        session = (
+            positions.schedule.formation_session
+            if positions.basis == "CONDITIONAL_ESTIMATE"
+            else positions.schedule.entry_session
+        )
+        reference = {
+            "unit": "bps",
+            "prior_session": session.isoformat() if positions.preceding is not None else None,
+        }
+        rows = groups["position_rows"] + groups["exit_rows"]
+        for row in rows:
+            row["change_reference"] = reference
+        if before is not None and positions.preceding is not None:
+            shares = (format_book_weight(share, precision=2) for share in positions.preceding)
+            before.update(zip(labels.values(), shares, strict=True))
+        body.update(groups)
+        body["summary"] = position_summary(positions, labels, rows)
+        body["review_selector"] = {
+            "update_task_id": body["task_id"],
+            "update_publication_hash": value.review_name,
+            "position_basis": positions.basis,
+        }
+        body["next_requests"] = (
+            {"review": holding_road}
+            if holding_road is not None
+            else {
+                **cast(dict[str, object], body.get("next_requests") or {}),
+                **review_requests(
+                    cast(dict[str, str], body["review_selector"]),
+                    cast(str | None, body.get("strategy_package_id")),
+                ),
+            }
+        )
+        if risk is not None:
+            # Report-only date Risk.
+            body["date_risk"] = risk(body, positions)
+        if review is not None and holding_road is None:
+            try:
+                standing = review(
+                    BookSelector(
+                        update_task_id=UUID(str(body["task_id"])),
+                        update_publication_hash=value.review_name,
+                        position_basis=positions.basis,
+                    ),
+                )
+            except Exception as error:
+                # Broken review lineage cannot hide sealed positions.
+                standing = {
+                    "status": "UNREADABLE",
+                    "detail": "Review standing unreadable.",
+                    "failure_code": public_failure(error, "evidence_review.standing_unreadable"),
+                }
+            body["review_standing"] = standing
+            expiry = standing.get("evidence_expires_at")
+            entry_open = positions.schedule.entry_open_at
+            if (
+                isinstance(expiry, str)
+                and (expires_at := datetime.fromisoformat(expiry)) < entry_open
+            ):
+                expiry_time = expires_at.astimezone(UTC).isoformat(sep=" ").removesuffix("+00:00")
+                entry_time = entry_open.astimezone(UTC).isoformat(sep=" ").removesuffix("+00:00")
+                body["review_expiry_warning"] = (
+                    f"The Evidence review expires at {expiry_time} UTC, before the entry open "
+                    f"at {entry_time} UTC. Use next_requests.evidence_preview for a new Evidence "
+                    "cutoff strictly after expiry. Allow time to finish the review before entry "
+                    "and check that the refreshed review covers the open."
+                )
+            later = cast(dict[str, object], standing.get("next_requests") or {}).get("review")
+            if later is not None:
+                cast(dict[str, object], body["next_requests"])["published_review"] = later
+    return body
+
+
+def position_summary(
+    positions: PortfolioUpdatePositions, labels: Mapping[str, str], rows: list[dict[str, Any]]
+) -> dict[str, object]:
+    """Summarize exact current weights using the already formatted position rows.
+
+    Exited positions stay in the full table; tiny positive holdings still count, and the held
+    weight sums their exact weights before it is written as the rows write theirs. Ranking
+    precedes display rounding, with ties in the canonical listing order.
+    """
+    by_listing = {row["listing_id"]: row for row in rows}
+    held = sorted(
+        (
+            (weight, listing)
+            for weight, listing in zip(positions.weights, labels, strict=True)
+            if weight > 0
+        ),
+        key=lambda item: -item[0],
+    )
+    return {
+        "position_basis": positions.basis,
+        "positions_count": len(held),
+        "held_weight": format_book_weight(sum(weight for weight, _ in held), precision=2),
+        "top_holdings": [by_listing[listing] for _, listing in held[:5]],
+    }
+
+
+def installed_source_binding(workspace: Path, manifest: ResearchWorkspaceManifest) -> str | None:
+    """The research input the installed strategy's lifecycle authority was built on, if kept.
+
+    Args:
+        workspace: The Host's workspace.
+        manifest: Its research workspace manifest.
+
+    Returns:
+        The input's binding hash, or None when no installed authority is kept.
+    """
+    try:
+        installed = installed_authority(workspace, manifest)
+    except (ValueError, OSError, KeyError):
+        return None
+    return None if installed is None else str(installed[1].input_binding_hash)
+
+
+def installed_authority(
+    workspace: Path, manifest: ResearchWorkspaceManifest, expected: str | None = None
+) -> tuple[Path, LifecyclePortfolioAuthority] | None:
+    """The installed strategy's lifecycle authority and its artifact root, if one is kept.
+
+    Args:
+        workspace: The Host's workspace.
+        manifest: Its research workspace manifest.
+        expected: The authority a saved book names, when required.
+
+    Returns:
+        The admitted artifact root and verified authority, or None when no binding is kept.
+
+    Raises:
+        ValueError: A bound path escapes the workspace, names another authority, or fails readback.
+        OSError: The bound artifact cannot be read.
+    """
+    # The research installation, in order: a saved book names its own authority.
+    references = [
+        *(a for a in manifest.strategy_artifacts if a.artifact_key == ARTIFACT_KEY),
+        *(v.artifact for v in manifest.research_strategies or ()),
+    ]
+    reference = next(
+        (
+            v
+            for v in references
+            if expected is not None and blake3_from_filename(Path(v.relative_path).stem) == expected
+        ),
+        next(iter(references), None),
+    )
+    if reference is None:
+        return None
+    path = confined(workspace, reference.relative_path)
+    if (
+        path.suffix != ".json"
+        or path.parent.name != CATEGORY
+        or path.parent.parent.name != "portfolio-strategy-lab"
+    ):
+        raise ValueError("portfolio_application.lifecycle_manifest_path_invalid")
+    digest = blake3_from_filename(path.stem)
+    if digest is None:
+        raise ValueError("portfolio_application.lifecycle_manifest_path_invalid")
+    if expected is not None and digest != expected:
+        raise ValueError("portfolio_application.saved_source_not_installed")
+    return path.parents[2], PortfolioResearchArtifactStore(path.parents[2]).load(
+        category=CATEGORY,
+        content_hash=digest,
+        model=LifecyclePortfolioAuthority,
+        identity_field="authority_hash",
+    )
+
+
+def universe_listing_ids(workspace: Path) -> dict[str, str]:
+    """Ticker to listing id, read from the universe the product itself resolves.
+
+    The review joins the window-end book on `listing_id`, and that id is the
+    universe's, not a ticker. Sealing the authority with the ticker in both
+    fields therefore mapped nothing: every position landed in the mapping gaps
+    and the scope came out empty before a single document was read.
+
+    The mapping comes from the same risk surface and Sector map the portfolio
+    composition resolves, rather than a restated universe. An authority bound
+    to a different universe revision than the book would fail the same way
+    and be much harder to diagnose.
+    """
+    installed = installed_authority(workspace, read_research_workspace_manifest(workspace))
+    if installed is None:
+        artifact_root = workspace / "runtime" / "artifacts"
+        surface = _risk_surface(artifact_root)
+        classification = _sector_map(
+            artifact_root, manifest_revision=surface.epoch.universe_manifest_revision
+        )
+    else:
+        artifact_root, authority = installed
+        surface = RiskReturnArtifactStore(artifact_root).load_manifest(
+            authority.risk_return_surface_hash
+        )
+        classification = PanelClosureArtifactStore(ArtifactResolver(artifact_root)).load_model(
+            category="sector-maps", content_hash=authority.sector_map_hash, model=SectorRevisionMap
+        )
+        if (
+            surface.surface_hash != authority.risk_return_surface_hash
+            or classification.manifest_revision != surface.epoch.universe_manifest_revision
+        ):
+            raise ValueError("portfolio_application.saved_source_binding_mismatch")
+    return {entry.provider_symbol: entry.listing_id for entry in classification.entries}
+
+
+def installed_temporal_statements(
+    workspace: Path, manifest: ResearchWorkspaceManifest, start: date, end: date
+) -> tuple[str, ...]:
+    """What an installed book can claim about time, from its strategy's research input.
+
+    Args:
+        workspace: The Host's workspace.
+        manifest: Its research workspace manifest.
+        start: The book's first session.
+        end: Its last.
+
+    Returns:
+        The statements, none when the installed input or its Panel is not kept.
+    """
+    binding = installed_source_binding(workspace, manifest)
+    if binding is None:
+        return ()
+    scope = binding_temporal_scope(workspace, binding, window_start=start, window_end=end)
+    return tuple(scope.get("statements", ())) if scope.get("status") == "RECORDED" else ()
+
+
+def saved_portfolio_context(
+    *,
+    workspace: Path,
+    packages: Mapping[str, FrozenStrategyPackage],
+    manifest: ResearchWorkspaceManifest,
+    program: PortfolioExecutionProgram,
+    session: date,
+) -> dict[str, Any]:
+    """Unknown/missing historical sources stay explicit; never consult current data."""
+    package = packages.get(program.strategy_package_hash or "")
+    context: dict[str, Any] = {
+        "strategy": None if package is None else package.model_dump(mode="json"),
+        "source": {
+            "status": "SOURCE_CONTEXT_NOT_AVAILABLE",
+            "authority_hash": program.alpha_evidence_manifest_hash,
+        },
+        "sectors": {"status": "UNAVAILABLE", "by_listing": {}},
+        "listing_labels": {},
+    }
+    recipe = next(
+        (
+            r
+            for r in FROZEN_RESEARCH_BOOK_RECIPES
+            if recipe_hashes_match(r.recipe_hash, program.policy_recipe_hash)
+        ),
+        None,
+    )
+    if recipe is not None:
+        context["book_policy"] = {
+            "policy_recipe_hash": recipe.recipe_hash,
+            "configuration": "PACKAGE_FROZEN",
+            "sleeve_notional": "PRESERVE_DRIFTED_SLEEVE_NOTIONAL",
+            "initial_staging": "ALL_SLEEVES",
+            "review_phase": recipe.review_phase,
+            "aggregate_cap_start_formation": recipe.aggregate_cap_start_formation,
+            "sizing_activation_formation": recipe.sizing_activation_formation,
+            "notice": (
+                "This exact frozen recipe governs the book; "
+                "legacy generic report labels do not redefine it."
+            ),
+        }
+    try:
+        installed = installed_authority(workspace, manifest, program.alpha_evidence_manifest_hash)
+        if installed is None:
+            return context
+        root, authority = installed
+        if (
+            authority.sector_map_hash != program.sector_map_hash
+            or session not in authority.formation_sessions
+        ):
+            raise ValueError("portfolio_application.saved_source_binding_mismatch")
+        row = authority.formation_sessions.index(session)
+        context["source"] = {
+            "status": "BOUND_SOURCE_METADATA",
+            "authority_hash": authority.authority_hash,
+            "input_binding_hash": authority.input_binding_hash,
+            "input_id": next(
+                (
+                    v.input_id
+                    for v in manifest.experiment_inputs or ()
+                    if v.binding_hash == authority.input_binding_hash
+                ),
+                None,
+            ),
+            "input_end": None
+            if authority.qa_outcome is None
+            else authority.qa_outcome.through.isoformat(),
+            "alpha_tasks": [
+                {
+                    **v.model_dump(mode="json", exclude={"formation_sessions"}),
+                    "target_recipe": next(
+                        c.target_recipe
+                        for c in package.component_plan
+                        if c.component_id == v.component_id
+                    ),
+                    "allocation_basis_points": next(
+                        c.allocation_basis_points
+                        for c in package.component_plan
+                        if c.component_id == v.component_id
+                    ),
+                }
+                for v in authority.components
+                if package is not None and v.component_id in package.component_ids
+            ],
+            "unavailable_return_policy": authority.unavailable_return_policy,
+            "data_exclusion_count": len(authority.data_exclusions),
+            "source_listing_count": len(authority.ordered_listing_ids),
+        }
+        context["temporal_scope"] = binding_temporal_scope(
+            workspace,
+            authority.input_binding_hash,
+            window_start=authority.formation_sessions[0],
+            window_end=session,
+        )
+        context["position_clock"] = {
+            "formation_session": session.isoformat(),
+            "decision_phase": "CLOSE_T",
+            "entry_session": authority.entry_sessions[row].isoformat(),
+            "execution_phase": "OPEN_T_PLUS_1",
+            "holding_end_session": authority.holding_end_sessions[row].isoformat(),
+            "state_transition_binding_hash": authority.transition.binding_hash,
+        }
+        context["sectors"], context["listing_labels"] = _saved_sector_context(
+            root, program.sector_map_hash, session
+        )
+    except (ValueError, OSError, KeyError) as error:
+        context["source"] = {
+            **context["source"],
+            "status": "SOURCE_CONTEXT_UNAVAILABLE",
+            "reason": str(error),
+        }
+    return context
+
+
+def saved_portfolio_sectors(
+    *,
+    workspace: Path,
+    manifest: ResearchWorkspaceManifest,
+    program: PortfolioExecutionProgram,
+    session: date,
+) -> dict[str, Any]:
+    """Read the book's sealed Sector history at a forward formation, never current labels.
+
+    A forward formation need not occur in the original historical return window. Its
+    classification still names the book's exact retained Sector revision and dated history.
+    Missing or mismatched sources remain explicitly unavailable.
+    """
+    try:
+        installed = installed_authority(workspace, manifest, program.alpha_evidence_manifest_hash)
+        if installed is None:
+            return {"status": "UNAVAILABLE", "by_listing": {}}
+        root, authority = installed
+        if authority.sector_map_hash != program.sector_map_hash:
+            raise ValueError("portfolio_application.saved_source_binding_mismatch")
+        sectors, _ = _saved_sector_context(root, program.sector_map_hash, session)
+        return sectors
+    except (ValueError, OSError, KeyError) as error:
+        return {"status": "UNAVAILABLE", "reason": str(error), "by_listing": {}}
+
+
+def _saved_sector_context(
+    artifact_root: Path, sector_map_hash: str, session: date
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """One sealed classification reader shared by historical and forward positions."""
+    closure_store = PanelClosureArtifactStore(ArtifactResolver(artifact_root))
+    sector = closure_store.load_model(
+        category="sector-maps", content_hash=sector_map_hash, model=SectorRevisionMap
+    )
+    return (
+        {
+            "status": "BOOK_EXECUTION",
+            "sector_revision": sector.sector_revision,
+            "coverage_hash": sector.map_hash,
+            "formation_session": session.isoformat(),
+            "by_listing": sector_history_as_of(closure_store, sector.sector_revision).at(session),
+        },
+        {value.listing_id: value.provider_symbol for value in sector.entries},
+    )
+
+
+def portfolio_report_context(
+    *,
+    workspace: Path,
+    packages: Mapping[str, FrozenStrategyPackage],
+    manifest: ResearchWorkspaceManifest,
+    program: PortfolioExecutionProgram,
+    session: date,
+) -> PortfolioReportContext:
+    """The static report consumes the same bound policy/names as dated CLI/Web readback."""
+    context = saved_portfolio_context(
+        workspace=workspace, packages=packages, manifest=manifest, program=program, session=session
+    )
+    return PortfolioReportContext(
+        program_hash=program.program_hash,
+        book_policy=context.get("book_policy", {}),
+        listing_labels=context["listing_labels"],
+    )
+
+
+def forward_update_read_requests(
+    operations: Any,
+    *,
+    source_book_task_id: UUID,
+    strategy_package_id: str,
+) -> tuple[PortfolioResearchOperationRequest, ...]:
+    """Select the latest retained task of each update kind for this exact source book.
+
+    Args:
+        operations: The installed operation owners and their shared task registry.
+        source_book_task_id: Historical book selected by the page.
+        strategy_package_id: Package the selected historical result recorded.
+
+    Returns:
+        Exact task readbacks whose verified checkpoint names this book and package.
+    """
+    if operations.updates is None:
+        return ()
+    result: list[PortfolioResearchOperationRequest] = []
+    tasks = tuple(reversed(operations.workspace_session.task_control_registry.tasks()))
+    for operation, owner, kind in (
+        (
+            "RESEARCH_UPDATE_READBACK",
+            operations.research_updates,
+            None if operations.research_updates is None else operations.research_updates.task_kind,
+        ),
+        ("PORTFOLIO_UPDATE_READBACK", operations.updates, PORTFOLIO_UPDATE_TASK_KIND),
+    ):
+        if owner is None:
+            continue
+        for task in tasks:
+            if task.task_kind != kind:
+                continue
+            plan = owner._plan_of(task, current=False)
+            package = (
+                plan.package_id
+                if isinstance(plan, DecisionAdvancementPlan)
+                else plan.strategy_package_id
+            )
+            if package != strategy_package_id:
+                continue
+            checkpoint = operations.updates.store.load_decision_checkpoint(plan.checkpoint_hash)
+            if (
+                checkpoint.book_task_id == source_book_task_id
+                and checkpoint.package.strategy_id == strategy_package_id
+            ):
+                result.append(
+                    PortfolioResearchOperationRequest(
+                        operation=cast(
+                            Literal["RESEARCH_UPDATE_READBACK", "PORTFOLIO_UPDATE_READBACK"],
+                            operation,
+                        ),
+                        task_id=task.task_id,
+                        strategy_package_id=strategy_package_id,
+                    )
+                )
+                break
+    return tuple(result)
+
+
+@verified_model_read_scope()
+@verified_lifecycle_admissions()
+def read_portfolio(
+    operations: Any,
+    request: PortfolioResearchOperationRequest,
+    *,
+    caller: OperationCaller = "HUMAN",
+) -> dict[str, Any]:
+    """Read one exact book and its retained Forward publications for any local consumer.
+
+    Args:
+        operations: The installed read owners and workspace session.
+        request: Exact book, optional saved session and Forward selection.
+        caller: The foreground or service caller performing this read.
+
+    Returns:
+        The verified book projection or its owner's refusal.
+    """
+
+    def execute(request: PortfolioResearchOperationRequest) -> dict[str, Any]:
+        body = (
+            operations.execute(request)
+            if caller == "HUMAN"
+            else operations.execute(request, caller=caller)
+        )
+        if caller == "SERVICE_AUTOMATION" and (returned_status(body) or "").startswith("REFUSED"):
+            # A background refusal must not complete a successful warming cycle,
+            # including one from a nested retained update readback.
+            raise LocalWebError(safe_failure_code(refusal_code(body)) or FAILURE_DETAIL_WITHHELD)
+        return cast(dict[str, Any], body)
+
+    performance = request.performance
+    scope = request.portfolio_scope
+    if scope is not None and (scope != "holdings" or performance == "latest"):
+        raise LocalWebError("local_web.query_parameter_invalid:scope")
+
+    def with_forward_performance(view: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+        # A historical date selection changes only its saved positions. The client
+        # keeps the same exact book's previously read rolling report; a full refresh
+        # still verifies new daily publications and updates the report.
+        if scope == "holdings":
+            return view
+        if body.get("reading_kind") != "INSTALLED_RESULT":
+            if performance != "latest":
+                return view
+            return {
+                **view,
+                "forward_performance": {"status": "NO_INSTALLED_STRATEGY", "available": False},
+                "forward_holdings": {"status": "NO_INSTALLED_STRATEGY", "available": False},
+            }
+        package = cast(dict[str, str], body["spec"])["strategy_package_id"]
+        updates = [
+            execute(request)
+            for request in forward_update_read_requests(
+                operations, source_book_task_id=task_id, strategy_package_id=package
+            )
+        ]
+        realized = [
+            cast(dict[str, Any], update["realized_performance"])
+            for update in updates
+            if update.get("strategy_package_id") == package
+            and isinstance(update.get("realized_performance"), dict)
+            and cast(dict[str, Any], update["realized_performance"]).get("source_book_task_id")
+            == str(task_id)
+        ]
+        if not realized:
+            if performance != "latest":
+                return view
+            return {
+                **view,
+                "forward_performance": {
+                    "status": "NO_REALIZED_FORWARD_PUBLICATION",
+                    "available": False,
+                },
+                "forward_holdings": {
+                    "status": "NO_RECORDED_FORWARD_HOLDINGS",
+                    "available": False,
+                },
+            }
+        latest = max(
+            realized,
+            key=lambda row: (
+                row["observed_through"],
+                row["published_at"],
+                row["publication_hash"],
+            ),
+        )
+        # The book's exact quoted cost selects an already sealed return lane.
+        # A quote outside the two recorded lanes remains explicitly unavailable.
+
+        cost = PortfolioPerSideCostAssumption.from_bps_per_side(
+            cast(dict[str, str], body["spec"])["cost_bps_per_side"]
+        )
+        lane = str(cost.cost_bps_per_side.normalize())
+        selected = latest["cost_lanes"].get(lane)
+        update = next(row for row in updates if row.get("realized_performance") == latest)
+        from alphalattice.control.product_host.composition.rolling_portfolio_report import (
+            read_rolling_report,
+        )
+
+        assert operations.application is not None and operations.updates is not None
+        publication = operations.updates.store.content.load_model(
+            category="decision-updates",
+            content_hash=update["publication"]["content_hash"],
+            model=decision_updates.PortfolioUpdatePublication,
+            identity_field="content_hash",
+        )
+        checkpoint = operations.updates.store.load_decision_checkpoint(
+            publication.input_checkpoint_hash or publication.checkpoint_hash
+        )
+        history = tuple(
+            operations.updates.store.content.load_model(
+                category="decision-updates",
+                content_hash=row["content_hash"],
+                model=decision_updates.PortfolioUpdatePublication,
+                identity_field="content_hash",
+            )
+            for row in update["history"]
+        )
+        assert manifest is not None
+        program = operations.application.ledger.load_program(manifest.program_hash)
+        sectors = saved_portfolio_sectors(
+            workspace=operations.application.workspace,
+            manifest=operations.workspace_manifest,
+            program=program,
+            session=publication.pending_proposal.schedule.formation_session
+            if publication.pending_proposal is not None
+            else publication.book.schedule.formation_session,
+        )
+        rolling = read_rolling_report(
+            application=operations.application, checkpoint=checkpoint, publications=history
+        )
+        # Benchmark values exist only for the base report's own recorded axis.
+        # A new daily result never manufactures a benchmark observation.
+        base_rows = {row["date"]: row for row in view.get("series", [])}
+        for row in cast(list[dict[str, Any]], rolling["curve"]):
+            base = base_rows.get(row["formation_session"], {})
+            row["benchmark"] = base.get("benchmark")
+            row["benchmarkDaily"] = base.get("benchmarkDaily")
+        context_fields = ("date_risk", "review_selector", "review_standing", "committee_context")
+        view = {
+            **view,
+            "rolling_performance": rolling,
+            "forward_holdings": {
+                **forward_holdings_view(
+                    checkpoint=checkpoint,
+                    publication=publication,
+                    history=history,
+                    source_book_task_id=str(task_id),
+                    strategy_package_id=package,
+                    reading_task_id=update["task_id"],
+                    publication_is_previous=update.get("publication_is_previous", False),
+                    sectors=sectors,
+                ),
+                **{key: update[key] for key in context_fields if key in update},
+            },
+        }
+        if performance != "latest":
+            return view
+        return {
+            **view,
+            "forward_performance": (
+                {
+                    "status": "RECORDED_REALIZED_FORWARD_WINDOW",
+                    "available": True,
+                    "reading_task_id": update["task_id"],
+                    "publication_is_previous": update.get("publication_is_previous", False),
+                    **selected,
+                }
+                if selected is not None
+                else {
+                    "status": "COST_LANE_NOT_RECORDED",
+                    "available": False,
+                    "cost_bps_per_side": lane,
+                }
+            ),
+        }
+
+    assert request.task_id is not None
+    task_id = request.task_id
+    task = str(task_id)
+    manifest = (
+        operations.application.pipeline.find_for_task(task_id)
+        if operations.application is not None
+        else None
+    )
+    if manifest is not None:
+        selected = request.portfolio_session
+        if selected is None:
+            # The exact result's recorded report end, never today's date or
+            # a newest result. The manifest's verified report supplies its
+            # end, so the complete REPORT is requested only once.
+            assert operations.application is not None
+            saved = operations.application.ledger.load_report(manifest.report_hash)
+            selected = saved.window_guard.selected_end.isoformat()
+        body = execute(
+            PortfolioResearchOperationRequest(
+                operation="REPORT",
+                result_hash=manifest.result_hash,
+                portfolio_session=selected,
+            )
+        )
+        if body.get("status") == "REFUSED":
+            return body
+        if body.get("originating_task_id") != task:
+            raise LocalWebError("portfolio_application.result_readback_mismatch")
+        return with_forward_performance(portfolio_view(body), body)
+    body = execute(
+        PortfolioResearchOperationRequest(
+            operation="EXPERIMENT_READBACK",
+            task_id=task_id,
+            portfolio_session=request.portfolio_session,
+        )
+    )
+    if body.get("status") == "REFUSED":
+        return body
+    return with_forward_performance(
+        portfolio_view(body, sectors=book_sectors(operations.workspace_session.workspace, body)),
+        body,
+    )
+
+
+_SECTOR_CACHE: BoundedMemo[tuple[str, ...], dict[str, Any]] = BoundedMemo()
+
+
+def configure_projection_memos(*, capacity: int | None = None) -> None:
+    """Set retained entries per pure Portfolio projection, or use the machine-derived default."""
+    global _SECTOR_CACHE, _DATE_RISK
+    _SECTOR_CACHE = BoundedMemo(capacity=capacity)
+    _DATE_RISK = BoundedMemo(capacity=capacity)
+
+
+def book_sectors(workspace: Path, body: Mapping[str, Any]) -> dict[str, Any]:
+    """The sector each listing of a saved book was classified with by the book's own execution.
+
+    Resolved exactly as the Portfolio handoff resolved it when the book ran: the sealed
+    research input's own source workspace, its universe manifest at the book's revision, the
+    Panel manifest of the book's snapshot, and the Feature state's Sector classification for
+    the book's listing axis, as it stood at the session shown. A sealed input never changes,
+    so the answer is kept per book source and session.
+    Absent, with the owner's reason, when any hop fails; nothing is guessed.
+    """
+    source = body.get("portfolio_source") or {}
+    binding, snapshot = source.get("input_binding_hash"), source.get("panel_snapshot_hash")
+    revision, listings = source.get("universe_revision"), source.get("ordered_listing_ids")
+    if not all(isinstance(v, str) for v in (binding, snapshot, revision)) or not isinstance(
+        listings, list
+    ):
+        return {
+            "status": "UNAVAILABLE",
+            "reason": "workbench.portfolio_source_incomplete",
+            "by_listing": {},
+        }
+    shown = (body.get("position") or {}).get("session")
+    canonical = json.dumps(
+        [
+            binding,
+            snapshot,
+            revision,
+            shown if isinstance(shown, str) else None,
+            [str(value) for value in listings],
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    key = (change_xxh3_128_hex(canonical.encode("utf-8")), canonical)
+    try:
+        # A sealed identity may be the same in two workspaces; each must still have its bytes.
+        read_factor_bundle(workspace, str(binding))
+        cached = _SECTOR_CACHE.get(key)
+        if cached is not None:
+            return cached
+        source_workspace, artifact_root = factor_input_paths(workspace, str(binding))
+        manifest = MarketDataRepository(source_workspace).load_universe_manifest_revision(
+            str(revision)
+        )
+        resolver = ArtifactResolver(artifact_root)
+        panel_manifest = resolver.load_feature_panel_manifest(
+            resolver.feature_panel_manifest_uri(str(snapshot))
+        )
+        labels, coverage_hash = _sector_by_listing_id(
+            workspace=source_workspace,
+            market_profile_id=manifest.profile.market_profile_id,
+            panel_manifest=panel_manifest,
+            listing_ids=tuple(str(v) for v in listings),
+        )
+    except Exception as error:
+        reason = owner_failure_code(error)
+        if reason is None and not isinstance(error, (ValueError, OSError, KeyError, TypeError)):
+            raise
+        reason = reason or "workbench.book_sectors_unavailable"
+        return {"status": "UNAVAILABLE", "reason": reason, "by_listing": {}}
+    value = {
+        "status": "BOOK_EXECUTION",
+        "sector_revision": str(
+            (panel_manifest.get("safe_summary") or {}).get("lineage", {}).get("sector_revision")
+            or ""
+        ),
+        "coverage_hash": coverage_hash,
+        "by_listing": (
+            labels.at(date.fromisoformat(shown)) if isinstance(shown, str) else dict(labels)
+        ),
+    }
+    _SECTOR_CACHE[key] = value
+    return value
+
+
+_DATE_RISK: BoundedMemo[tuple[str, ...], dict[str, Any]] = BoundedMemo()
+"""Each publication's Risk, bound to its authority, recipe, positions and current carried rows."""
+
+
+def date_risk(
+    workspace: Path,
+    manifest: ResearchWorkspaceManifest,
+    readback: Mapping[str, Any],
+    positions: PortfolioUpdatePositions,
+) -> dict[str, Any]:
+    """A research update's positions' predicted Risk under the installed recipe, report only.
+
+    The book's own return surface, carried in memory to the positions' formation session by
+    returns derived from the workspace's market data for the sessions since it ends; a name
+    without them is uncovered. Where none derive, the Risk stands at the first session that
+    surface serves, dated, with the sessions before the positions. Where nothing fits,
+    NOT_EVALUATED names why. Nothing is written.
+    """
+    try:
+        return _date_risk(workspace, manifest, readback, positions)
+    except (ValueError, OSError, KeyError, IndexError, RuntimeError) as error:
+        return _unevaluated(safe_failure_code(str(error)) or "risk_research.date_risk_unavailable")
+
+
+def _unevaluated(reason: str, covered: float = 0.0) -> dict[str, Any]:
+    return {"risk_status": "NOT_EVALUATED", "reason": reason, "covered_weight": covered}
+
+
+def _risk_session_gap(start: date, through: date) -> int:
+    return sum(
+        start < point.formation_session <= through
+        for point in planned_local_qa_schedule(start, through)
+    )
+
+
+def _dated_risk_inputs(
+    workspace: Path,
+    surface: CausalRiskReturnSurface,
+    classification: SectorRevisionMap,
+    sessions: tuple[date, ...],
+    session: date,
+    readback: Mapping[str, Any],
+    positions: PortfolioUpdatePositions,
+) -> tuple[
+    date,
+    NDArray[np.float64],
+    list[str],
+    tuple[str, ...],
+    set[str],
+    dict[str, float],
+    float,
+    tuple[date, ...],
+]:
+    """Prepare the covered listing axis and return history for one dated position."""
+    classified = {entry.listing_id for entry in classification.entries}
+    listings = tuple(v for v in surface.epoch.ordered_listing_ids if v in classified)
+    calendar = (
+        [p.formation_session for p in planned_local_qa_schedule(sessions[-1], session)]
+        if session > sessions[-1]
+        else [session]
+    )
+    gap = tuple(v for v in calendar if sessions[-1] < v < session)
+    carried = _carried_returns(workspace, surface, listings, (sessions[-1], *gap))
+    formation, forward, hashes = (
+        (session, *carried) if carried else (calendar[1], np.empty((0, len(listings))), [])
+    )
+    missing = {v for v, column in zip(listings, forward.T, strict=True) if np.isnan(column).any()}
+    held = dict(zip(readback["listing_labels"], positions.weights, strict=True))
+    total = sum(abs(w) for w in held.values())
+    covered = sum(abs(held.get(v, 0.0)) for v in listings if v not in missing) / (total or 1.0)
+    return formation, forward, hashes, listings, missing, held, covered, gap
+
+
+def _date_risk(
+    workspace: Path,
+    manifest: ResearchWorkspaceManifest,
+    readback: Mapping[str, Any],
+    positions: PortfolioUpdatePositions,
+) -> dict[str, Any]:
+    session = positions.schedule.formation_session
+    # A drafted strategy's positions read its own authority's Risk; the installed books', the
+    # research slot's.
+    package = readback.get("strategy_package_id")
+    drafted = next(
+        (
+            blake3_from_filename(Path(v.artifact.relative_path).stem)
+            for v in manifest.research_strategies or ()
+            if v.strategy_id == package
+        ),
+        None,
+    )
+    installed = installed_authority(workspace, manifest, drafted)
+    if installed is None:
+        raise ValueError("risk_research.installed_risk_surface_absent")
+    root, authority = installed
+    surface = RiskReturnArtifactStore(root).load_manifest(authority.risk_return_surface_hash)
+    reader = CausalRiskReturnReader(root)
+    closure = PanelClosureArtifactStore(ArtifactResolver(root))
+    sessions = reader.available_sessions(surface)
+    classification = named(  # the risk producer's Sectors, through world
+        closure.load_model(
+            category="sector-maps", content_hash=authority.sector_map_hash, model=SectorRevisionMap
+        )
+    )
+    formation, forward, hashes, listings, missing, held, covered, gap = _dated_risk_inputs(
+        workspace, surface, classification, sessions, session, readback, positions
+    )
+    producer = RiskSurfaceProducer()
+    recipe = producer.recipe
+    required = recipe.conditional_volatility_initialization_sessions + recipe.factor_fit_sessions
+    stop = bisect_left(sessions, formation)  # the rows a formation reads end before it
+    kept = sessions[max(0, stop - required + len(forward)) : stop]
+    if not covered or len(kept) + len(forward) != required:
+        why = "return_surface_short_of_the_date" if covered else "positions_outside_the_risk_axis"
+        return _unevaluated(f"risk_research.{why}", covered)
+    columns = [surface.epoch.ordered_listing_ids.index(v) for v in listings]
+    source = canonical_hash({"surface": surface.surface_hash, "carried": hashes})
+    names = {row["listing_id"]: row for row in holdings(readback)}
+    canonical = json.dumps(
+        [
+            readback["publication"]["content_hash"],
+            authority.authority_hash,
+            recipe.recipe_hash,
+            positions.position_hash,
+            formation.isoformat(),
+            positions.schedule.entry_session.isoformat(),
+            positions.weights,
+            list(readback["listing_labels"].items()),
+            [(listing, row["alias"], row["name"]) for listing, row in names.items()],
+            source,
+        ],
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+    key = (change_xxh3_128_hex(canonical.encode("utf-8")), canonical)
+    cached = _DATE_RISK.get(key)
+    if cached is not None:
+        return cached
+    model = producer.produce(
+        RiskDecompositionInputs.at(
+            formation,
+            (*kept, *gap[: len(forward)]),
+            listings,
+            np.vstack([reader.read_sessions(surface, kept)[:, columns], forward]),
+            classification,
+            source,
+            sector_history_as_of(closure, classification.sector_revision).subset(listings),
+        ),
+        store=catalog_factor_surfaces(),
+    ).surface
+    w = np.asarray([0.0 if v in missing else held.get(v, 0.0) for v in listings])
+    variance, shares = float(model.book_variance(w)), model.variance_shares(w)
+    systematic, specific = model.variance_split(w)
+    value = {
+        "risk_status": "EVALUATED",
+        "risk_as_of": formation.isoformat(),
+        "sessions_before_the_positions": _risk_session_gap(
+            formation, positions.schedule.entry_session
+        ),
+        "volatility_per_session": float(np.sqrt(variance)),
+        "volatility_annualized": float(np.sqrt(variance * TRADING_SESSIONS_PER_YEAR)),
+        "systematic_share": float(systematic) / variance,
+        "specific_share": float(specific) / variance,
+        "top_contributors": [
+            {
+                "listing_id": listings[i],
+                "alias": names[listings[i]]["alias"],
+                "name": names[listings[i]]["name"],
+                "weight": float(w[i]),
+                "share": float(shares[i]),
+            }
+            for i in np.argsort(-shares, kind="stable")[:5]
+            if w[i]
+        ],
+        "covered_weight": covered,
+        "source_hash": source,
+        "claim": "REPORT_ONLY_NEVER_USED_FOR_WEIGHTS",
+    }
+    if formation == session and not missing:
+        _DATE_RISK[key] = value
+    return value
+
+
+def _carried_returns(
+    workspace: Path, surface: CausalRiskReturnSurface, listings: tuple[str, ...], sessions: Any
+) -> tuple[NDArray[np.float64], list[str]] | None:
+    """The returns of `sessions` after the first, derived as the surface's own from market data.
+
+    A listing the workspace's market data lacks stays NaN; None when none derives.
+    """
+    if len(sessions) < 2:
+        return np.empty((0, len(listings))), []
+    market = MarketDataRepository(workspace)
+    try:
+        universe = market.load_universe_manifest_revision(surface.epoch.universe_manifest_revision)
+        scope = market.listing_scope(universe, listing_ids=listings)
+    except (ValueError, OSError, KeyError):
+        return None
+    returns = np.full((len(sessions) - 1, len(listings)), np.nan)
+    hashes: list[str] = []
+    sources = listing_sources(market, scope, sessions)
+    for listing in scope:
+        try:
+            rows = listing_returns(universe, listing, sessions, sources)
+        except RiskReturnSurfaceError:
+            continue
+        returns[:, listings.index(listing.listing_id)] = [r["open_total_return_log"] for r in rows]
+        hashes.extend(str(row["row_hash"]) for row in rows)
+    return (returns, hashes) if hashes else None

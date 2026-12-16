@@ -1,0 +1,193 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+"""The repository root is the product's tracked set at HEAD: its required public files, nothing
+loose, and no local file of the checkout it was started from."""
+
+import re
+from pathlib import Path
+
+import pytest
+
+from alphalattice.capabilities.domain_contracts import spawn
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+# The project's license is Apache-2.0, and its NOTICE joins it.
+# CLAUDE.md imports the agent guide AGENTS.md for Claude Code.
+ROOT_REQUIRED = {
+    "AGENTS.md",
+    "CLA.md",
+    "CLAUDE.md",
+    "GOVERNANCE.md",
+    "LAWS.md",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md",
+    "SECURITY.md",
+    "pyproject.toml",
+    "uv.lock",
+}
+# The contribution agreement, governance and private reporting policy are required
+# public documents; the build configuration and contribution guide may join them.
+ROOT_ALLOWED = ROOT_REQUIRED | {"mkdocs.yml", "NOTICE", "CONTRIBUTING.md"}
+
+
+def _assert_root_complete(root: Path) -> None:
+    """The root as git tracks it at HEAD, never the working tree: a checkout's ignored or untracked
+    local files (CLAUDE.local.md, AGENTS.override.md) are never the product's."""
+    tracked = set(
+        spawn.run(
+            ("git", "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "HEAD"),
+            cwd=root,
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+        ).stdout.splitlines()
+    )
+    assert any("/" in path for path in tracked)  # the whole tree, never the root alone
+    assert not any(path.startswith("product-desgin/") for path in tracked)
+    root_files = {path for path in tracked if "/" not in path and not path.startswith(".")}
+    assert not {path for path in tracked if "/" not in path and path.endswith(".py")}
+    assert ROOT_REQUIRED <= root_files <= ROOT_ALLOWED, sorted(root_files - ROOT_ALLOWED)
+
+
+def _root_fixture(root: Path, case: str) -> Path:
+    """A committed root with every required file, then the case's local or tracked addition."""
+    git = ("git", "-c", "user.name=t", "-c", "user.email=t@localhost")
+    spawn.run(("git", "init", "-q", str(root)), check=True)
+    (root / "docs").mkdir()
+    for name in (*ROOT_REQUIRED, "docs/README.md"):
+        (root / name).write_text("x\n", encoding="utf-8")
+    (root / ".gitignore").write_text("CLAUDE.local.md\nAGENTS.override.md\n", encoding="utf-8")
+    if case == "tracked unexpected file":
+        (root / "NOTES.md").write_text("a stray note\n", encoding="utf-8")
+    if case == "tracked hidden python":
+        (root / ".hidden.py").write_text("x = 1\n", encoding="utf-8")
+    spawn.run((*git, "add", "-A"), cwd=root, check=True)
+    spawn.run((*git, "commit", "-q", "-m", "root"), cwd=root, check=True)
+    for local in ("CLAUDE.local.md", "AGENTS.override.md", "scratch.md"):  # ignored, and untracked
+        (root / local).write_text("a maintainer's own\n", encoding="utf-8")
+    return root
+
+
+@pytest.mark.proves("architecture.repository_root_is_its_tracked_public_set")
+@pytest.mark.parametrize(
+    "case",
+    ["this checkout", "ignored local files", "tracked unexpected file", "tracked hidden python"],
+)
+def test_canonical_product_design_and_repository_root_are_complete(tmp_path, case) -> None:
+    """The root's tracked files at HEAD are the required and allowed set, whatever lies beside."""
+    root = ROOT if case == "this checkout" else _root_fixture(tmp_path / "repo", case)
+    if case == "tracked unexpected file":  # a file the product tracks is still refused by name
+        with pytest.raises(AssertionError, match=r"NOTES\.md"):
+            _assert_root_complete(root)
+        return
+    if case == "tracked hidden python":
+        with pytest.raises(AssertionError):
+            _assert_root_complete(root)
+        return
+    _assert_root_complete(root)
+    if case != "this checkout":
+        return
+    tracked_markdown = spawn.run(
+        ("git", "-c", "core.quotepath=false", "ls-files", "*.md"),
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        encoding="utf-8",
+    ).stdout.splitlines()
+    stale_links = tuple(
+        path
+        for value in tracked_markdown
+        if re.search(r"\]\([^)]*product-desgin", (path := ROOT / value).read_text(encoding="utf-8"))
+    )
+    assert stale_links == ()
+
+
+# Codex joins the project's AGENTS files root-down, from the enclosing Git root to the folder, and
+# cuts them at `project_doc_max_bytes` (32 KiB by default): a person's own AGENTS.md at their
+# repository's root comes first, so the guide leaves a reserve and Codex still loads it whole.
+CODEX_PROJECT_DOC_MAX_BYTES = 32 * 1024
+GUIDE_RESERVE_BYTES = 2 * 1024
+GUIDE_KEPT_BYTES = CODEX_PROJECT_DOC_MAX_BYTES - 2 * GUIDE_RESERVE_BYTES
+"""Even a cut twice the reserve keeps these whole: what only a person decides, how to ask for a
+strategy's activation, the first use, where a workspace goes, and which Workbench link the person
+gets on a first use and a Daily, and by what form it is known. A heading protects its section;
+other words, their paragraph."""
+PROTECTED = (
+    b"### What only a person decides",
+    b"Outside the first use, activation is the person's",
+    b"## Run the first use from the person's sentence",
+    b"Create each workspace inside the folder the person opened, as `workspaces/<name>`",
+    b"Without that browser, give the person the launch link once the Host serves",
+    b"`/launch?key=` link on serve's `Portfolio Research workspace:` line or "
+    b"`workbench.launch_url`",
+    b"On a Host already serving, run `alphalattice --workspace <workspace> workbench link`",
+    b"With a goal, use the Codex wait below.",
+    b"criterion answers (yours, from the recorded evidence, never the person's)",
+)
+
+
+def _guide_faults(guide: bytes) -> list[str]:
+    """What keeps Codex from loading the guide's protected rules whole: its size past the reserve,
+    a protected rule cut from it, or a protected section or paragraph ending past the kept bytes (a
+    section ends at the next heading of its level or above, a paragraph at its blank line, either at
+    the guide's end)."""
+    faults = []
+    if len(guide) > CODEX_PROJECT_DOC_MAX_BYTES - GUIDE_RESERVE_BYTES:
+        faults.append(f"size {len(guide)}")
+    for rule in PROTECTED:
+        begin = guide.find(rule)
+        if begin < 0:
+            faults.append(f"{rule.decode()} missing")
+            continue
+        level = rule.split(b" ", 1)[0]
+        marks = (
+            [b"#" * n + b" " for n in range(1, len(level) + 1)] if level.startswith(b"#") else []
+        )
+        later = [guide.find(b"\n" + mark, begin + len(rule)) for mark in marks]
+        later = later or [guide.find(b"\n\n", begin)]
+        end = min((at + 1 for at in later if at >= 0), default=len(guide))
+        if end > GUIDE_KEPT_BYTES:
+            faults.append(f"{rule.decode()} ends at {end}")
+    return faults
+
+
+@pytest.mark.proves("pipeline.agent_guide_loads_whole_in_codex")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "this checkout",
+        "a 30,721-byte guide",
+        "a protected rule cut",
+        "a protected rule past 28 KiB",
+    ],
+)
+def test_codex_loads_the_whole_agent_guide_beside_a_persons_own_instructions(case) -> None:
+    """Control: the guide fits Codex's budget and keeps each protected rule whole within 28 KiB, and
+    a guide one byte too large, cut of a protected rule or with one past 28 KiB is refused."""
+    guide = (ROOT / "AGENTS.md").read_bytes()
+    if case == "this checkout":
+        assert _guide_faults(guide) == []
+        return
+    if case == "a 30,721-byte guide":
+        bigger = guide + b"x" * (CODEX_PROJECT_DOC_MAX_BYTES - GUIDE_RESERVE_BYTES + 1 - len(guide))
+        assert len(bigger) == 30_721 and _guide_faults(bigger) == ["size 30721"]
+        return
+    if case == "a protected rule cut":
+        cut = guide.replace(PROTECTED[3], b"For a new workspace under the current data root")
+        cut = cut.replace(PROTECTED[5], b"launch link")
+        assert _guide_faults(cut) == [f"{PROTECTED[i].decode()} missing" for i in (3, 5)]
+        return
+    decisions = guide.index(PROTECTED[0])
+    section = guide[decisions : guide.index(b"\n### ", decisions + 1) + 1]
+    rules = b"".join(rule + b"\n\n" for rule in PROTECTED[3:])
+    early = b"# Guide\n\n" + PROTECTED[2] + b"\n\n" + rules + b"## Other\n\n"
+    filler = b"filler\n" * ((GUIDE_KEPT_BYTES - len(early) - len(section)) // 7 + 1)
+    late = early + filler + section + b"## End\n"
+    assert len(late) <= CODEX_PROJECT_DOC_MAX_BYTES - GUIDE_RESERVE_BYTES
+    faults = _guide_faults(late)
+    assert [fault.split(" ends at ")[0] for fault in faults] == [
+        "### What only a person decides",
+        "Outside the first use, activation is the person's",
+    ]

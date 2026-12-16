@@ -1,0 +1,780 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+rules:
+  - id: child-without-no-window
+    message: >-
+      A child launched without creationflags opens a visible console on Windows. Use the product's
+      process owner or pass creationflags=CREATE_NO_WINDOW.
+    severity: ERROR
+    languages: [python]
+    patterns:
+      - pattern-either:
+          - patterns:
+              - pattern: subprocess.$F(...)
+              - pattern-not: subprocess.$F(..., creationflags=$FLAGS, ...)
+          - pattern: subprocess.$F(..., creationflags=0, ...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(run|Popen|call|check_call|check_output)$
+      # unpacked options carry the flags only where the same scope visibly sets them
+      - pattern-not-inside: |
+          $O = {..., "creationflags": $X, ...}
+          ...
+          subprocess.$F(..., **$O, ...)
+      - pattern-not-inside: |
+          $O = dict(..., creationflags=$X, ...)
+          ...
+          subprocess.$F(..., **$O, ...)
+      - pattern-not-inside: |
+          $O.setdefault("creationflags", $X)
+          ...
+          subprocess.$F(..., **$O, ...)
+  - id: walk-without-onerror
+    message: >-
+      os.walk skips unreadable directories silently, so a count, copy or deletion can pass on part of a tree.
+      Pass onerror= that raises, or record each error by name.
+    severity: ERROR
+    languages: [python]
+    patterns:
+      - pattern: os.walk(...)
+      - pattern-not: os.walk(..., onerror=$HANDLER, ...)
+  - id: glob-suppresses-oserror
+    message: >-
+      Path.glob, Path.rglob and glob.glob suppress OSError from scandir (Python 3.12), so an unreadable directory
+      reads as empty. Enumerate with os.scandir and refuse unreadable entries by name.
+    severity: ERROR
+    languages: [python]
+    pattern-either:
+      - pattern: $P.glob(...)
+      - pattern: $P.rglob(...)
+      - pattern: $P.iglob(...)
+  - id: call-without-timeout
+    message: >-
+      A blocking call without a timeout can hang its caller for good. Pass a finite timeout (never None).
+    severity: ERROR
+    languages: [python]
+    patterns:
+      - pattern-not-inside: asyncio.create_task(...)
+      - pattern-either:
+        - patterns:
+            - pattern: subprocess.$F(...)
+            - metavariable-regex:
+                metavariable: $F
+                regex: ^(run|call|check_call|check_output)$
+            - pattern-not: subprocess.$F(..., timeout=$T, ...)
+        - patterns:
+            - pattern: wk.core.spawn.run(...)
+            - pattern-not: wk.core.spawn.run(..., timeout=$T, ...)
+        - patterns:
+            - pattern: $P.communicate(...)
+            - pattern-not: $P.communicate(..., timeout=$T, ...)
+            - pattern-not: $P.communicate($A, $B)
+            - pattern-not-inside: |
+                $P.kill()
+                ...
+        - patterns:
+            - pattern: $P.wait()
+            - pattern-not-inside: |
+                $P.kill()
+                ...
+        - pattern: $T.join()
+        - patterns:
+            - pattern: $Q.get()
+            - metavariable-regex:
+                metavariable: $Q
+                regex: ^(?!_?[A-Z][A-Z0-9_]*$).*
+        - pattern: $Q.get(True)
+        - pattern: $Q.get(block=True)
+        - pattern: $L.acquire()
+        - pattern: $L.acquire(True)
+        - pattern: $L.acquire(blocking=True)
+        - patterns:
+            - pattern-inside: |
+                $F = $E.submit(...)
+                ...
+            - pattern: $F.result()
+            - pattern-not-inside: $F.done() and $X
+            - pattern-not-inside: |
+                if $F.done():
+                    ...
+        - patterns:
+            - pattern-either:
+                - pattern: urllib.request.urlopen($U)
+                - pattern: urllib.request.urlopen($U, $D)
+                - pattern: urllib.request.urlopen($U, data=$D)
+        - pattern: socket.create_connection($A)
+        - pattern: $F(..., timeout=None, ...)
+  - id: while-true-without-deadline
+    message: >-
+      A while True loop with no monotonic deadline or stop event can spin or hang for good, and a thread looping so
+      can never be ended. Bound it by time.monotonic() or loop a thread on `while not stop.wait(interval)`.
+    severity: ERROR
+    languages: [python]
+    patterns:
+      - pattern: |
+          while True:
+              ...
+      # exempt only where a bound or stop check ends the loop (directly, or through a variable it
+      # sets from the bound): a mention of a clock is not a bound
+      - pattern-not: |
+          while True:
+              ...
+              if <... time.monotonic() ...>:
+                  ...
+                  break
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... time.monotonic() ...>:
+                  ...
+                  return ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... time.monotonic() ...>:
+                  ...
+                  raise
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... time.monotonic() ...>:
+                  ...
+                  raise ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... time.monotonic() ...>:
+                  ...
+                  raise $R from $F
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... clock() ...>:
+                  ...
+                  break
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... clock() ...>:
+                  ...
+                  return ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... clock() ...>:
+                  ...
+                  raise
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... clock() ...>:
+                  ...
+                  raise ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... clock() ...>:
+                  ...
+                  raise $R from $F
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... deadline ...>:
+                  ...
+                  break
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... deadline ...>:
+                  ...
+                  return ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... deadline ...>:
+                  ...
+                  raise
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... deadline ...>:
+                  ...
+                  raise ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... deadline ...>:
+                  ...
+                  raise $R from $F
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... $E.is_set() ...>:
+                  ...
+                  break
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... $E.is_set() ...>:
+                  ...
+                  return ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... $E.is_set() ...>:
+                  ...
+                  raise
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... $E.is_set() ...>:
+                  ...
+                  raise ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... $E.is_set() ...>:
+                  ...
+                  raise $R from $F
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... $E.wait(...) ...>:
+                  ...
+                  break
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... $E.wait(...) ...>:
+                  ...
+                  return ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... $E.wait(...) ...>:
+                  ...
+                  raise
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... $E.wait(...) ...>:
+                  ...
+                  raise ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              if <... $E.wait(...) ...>:
+                  ...
+                  raise $R from $F
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... time.monotonic() ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  break
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... time.monotonic() ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  return ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... time.monotonic() ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  raise
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... time.monotonic() ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  raise ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... time.monotonic() ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  raise $R from $F
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... clock() ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  break
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... clock() ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  return ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... clock() ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  raise
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... clock() ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  raise ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... clock() ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  raise $R from $F
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... deadline ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  break
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... deadline ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  return ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... deadline ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  raise
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... deadline ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  raise ...
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              $L = <... deadline ...>
+              ...
+              if <... $L ...>:
+                  ...
+                  raise $R from $F
+              ...
+      - pattern-not: |
+          while True:
+              ...
+              try:
+                  ...
+              except FileExistsError:
+                  continue
+              ...
+  - id: poll-without-deadline
+    message: >-
+      A polling loop (a while that waits between checks) with no monotonic deadline can wait for good. Bound it by
+      time.monotonic().
+    severity: ERROR
+    languages: [python]
+    patterns:
+      - pattern: |
+          while $C:
+              ...
+      - pattern-not: |
+          while True:
+              ...
+      - pattern-either:
+          - pattern: |
+              while $C:
+                  ...
+                  <... time.sleep(...) ...>
+                  ...
+          - pattern: |
+              while $C:
+                  ...
+                  <... $E.wait($I) ...>
+                  ...
+      - pattern-not: |
+          while <... time.monotonic() ...>:
+              ...
+      - pattern-not: |
+          while $C:
+              ...
+              <... time.monotonic() ...>
+              ...
+      - pattern-not: |
+          while $C:
+              ...
+              <... time.perf_counter() ...>
+              ...
+      - pattern-not: |
+          while <... $E.is_set() ...>:
+              ...
+      - pattern-not: |
+          while not $S.is_set():
+              ...
+      - pattern-not: |
+          while not $E.wait($I):
+              ...
+  - id: busy-wait
+    message: >-
+      A loop that only re-checks its condition spins a CPU until it changes. Use a bounded wait.
+    severity: ERROR
+    languages: [python]
+    pattern-either:
+      - pattern: |
+          while $C:
+              pass
+      - pattern: |
+          while $C:
+              continue
+  - id: retry-without-bound
+    message: >-
+      A retry over itertools.count() has no attempt or time bound. Bound its attempts.
+    severity: ERROR
+    languages: [python]
+    patterns:
+      - pattern: |
+          for $I in itertools.count(...):
+              ...
+      - pattern-not: |
+          for $I in itertools.count(...):
+              ...
+              <... time.monotonic() ...>
+              ...
+  - id: wall-clock-deadline
+    message: >-
+      time.time() moves with the wall clock, so a deadline on it can end early or never. Use time.monotonic().
+    severity: ERROR
+    languages: [python]
+    pattern-either:
+      - pattern: time.time() + $X
+      - pattern: time.time() < $X
+      - pattern: time.time() <= $X
+      - pattern: time.time() > $X
+      - pattern: time.time() >= $X
+      - pattern: $X < time.time()
+      - pattern: $X <= time.time()
+      - pattern: $X > time.time()
+      - pattern: $X >= time.time()
+      - pattern: $X - time.time()
+  - id: deadline-reset-in-loop
+    message: >-
+      A deadline set again on every pass of the loop it bounds never arrives. Set it once, before the loop.
+    severity: ERROR
+    languages: [python]
+    pattern-either:
+      - pattern: |
+          while <... $D ...>:
+              ...
+              $D = time.monotonic() + $T
+              ...
+      - pattern: |
+          while True:
+              ...
+              $D = time.monotonic() + $T
+              ...
+              if <... $D ...>:
+                  ...
+              ...
+      - pattern: |
+          while True:
+              ...
+              if <... $D ...>:
+                  ...
+              ...
+              $D = time.monotonic() + $T
+              ...
+  - id: blocking-under-lock
+    message: >-
+      A sleep or blocking call while a lock is held stalls every other holder for its whole length. Release the lock
+      first, or bound the call and keep it short.
+    severity: ERROR
+    languages: [python]
+    patterns:
+      - pattern-inside: |
+          with $L:
+              ...
+      - metavariable-regex:
+          metavariable: $L
+          regex: (?i).*(lock|mutex).*
+      - pattern-either:
+          - pattern: time.sleep(...)
+          - pattern: subprocess.$F(...)
+          - pattern: wk.core.spawn.run(...)
+          - pattern: $X.wait(...)
+          - pattern: $X.join()
+          - pattern: $X.result(...)
+          - pattern: urllib.request.urlopen(...)
+  - id: fetchall-rows-into-python
+    message: >-
+      fetchall() rows iterated or built into Python objects cost microseconds a row; a bulk read
+      leaves DuckDB as Arrow (to_arrow_table) or NumPy (fetchnumpy), and a lookup of a few
+      values is fetchone() or a SQL aggregate.
+    severity: ERROR
+    languages: [python]
+    paths:
+      include:
+        - "/src/alphalattice/foundation/data_layer/"
+        - "/src/alphalattice/**/storage/"
+    pattern-either:
+      - pattern: |
+          for $ROW in $Q.fetchall():
+              ...
+      - pattern: "[$E for $ROW in $Q.fetchall()]"
+      - pattern: "[$E for $ROW in $Q.fetchall() if $C]"
+      - pattern: "{$E for $ROW in $Q.fetchall()}"
+      - pattern: "{$E for $ROW in $Q.fetchall() if $C}"
+      - pattern: "{$K: $V for $ROW in $Q.fetchall()}"
+      - pattern: "{$K: $V for $ROW in $Q.fetchall() if $C}"
+      - pattern: "($E for $ROW in $Q.fetchall())"
+      - pattern: "dict($Q.fetchall())"
+      - patterns:
+          - pattern-inside: |
+              $ROWS = $Q.fetchall()
+              ...
+          - pattern-either:
+              - pattern: |
+                  for $ROW in $ROWS:
+                      ...
+              - pattern: "[$E for $ROW in $ROWS]"
+              - pattern: "[$E for $ROW in $ROWS if $C]"
+              - pattern: "{$E for $ROW in $ROWS}"
+              - pattern: "{$E for $ROW in $ROWS if $C}"
+              - pattern: "{$K: $V for $ROW in $ROWS}"
+              - pattern: "{$K: $V for $ROW in $ROWS if $C}"
+              - pattern: "($E for $ROW in $ROWS)"
+              - pattern: "dict($ROWS)"
+  - id: duckdb-open-outside-the-storage-port
+    message: >-
+      A DuckDB instance opened here bypasses the storage sessions, which open each data root once
+      per process. Open through alphalattice.kernel.storage (storage.connect, storage.memory, or
+      the workspace database owner), whose one driver holds the product's call of duckdb.connect.
+    severity: ERROR
+    languages: [python]
+    paths:
+      include:
+        - "/src/alphalattice/"
+      exclude:
+        - "/src/alphalattice/control/workspace_runtime/reader_threads.py"
+    pattern: duckdb.connect(...)
+  - id: sql-row-hash-udf
+    message: >-
+      A string naming the alphalattice_blake3 SQL function lets a statement have DuckDB's threads
+      call Python, which waits on the interpreter lock for every batch. Build the row hash's wire
+      in SQL under a column name and hash it through
+      alphalattice.control.workspace_runtime.reader_threads.sql_row_hashes, which hashes the column
+      once on the calling thread, its digests equal byte for byte.
+    severity: ERROR
+    languages: [python]
+    paths:
+      include:
+        - "/src/alphalattice/"
+      exclude:
+        - "/src/alphalattice/control/workspace_runtime/reader_threads.py"  # the registration
+    # It reads no SQL: any string literal or f-string naming the function, in any case, is refused,
+    # so every quoting, comment and spacing a call can take is too. A name built by concatenating
+    # parts is outside its scope.
+    patterns:
+      - pattern-either:
+          - pattern-inside: '"..."'
+          - pattern-inside: f"..."
+      - pattern-regex: (?i)alphalattice_blake3
+  - id: exclusive-create-lock
+    message: >-
+      An exclusive-create file held as a lock (open(..., "x") or os.open with O_EXCL, then the same
+      path unlinked in a finally) stays held forever when its holder crashes before the finally,
+      and every later writer is refused until someone deletes it by hand. Take an operating-system
+      lock on an opened file instead (alphalattice.kernel.storage.port.lock_byte, taken at once or
+      refused, its caller bounding any wait); the kernel lets it go when its process ends. A
+      create-once record (a receipt, a part file, a fence kept on purpose) is no lock and passes, as
+      does a part file linked into place in its try.
+    severity: ERROR
+    languages: [python]
+    pattern-either:
+      - patterns:  # sentinels made in a loop and kept in a list, the finally unlinking that list's members
+          - pattern-either:
+              - pattern: |
+                  try:
+                      ...
+                      for $L in $LOCKS:
+                          ...
+                          with $L.open("$MODE", ...) as $S:
+                              ...
+                          ...
+                          $HELD.append($L)
+                      ...
+                  finally:
+                      ...
+                      for $K in $ITER:
+                          ...
+                          $CLEAN
+              - pattern: |
+                  try:
+                      ...
+                      for $L in $LOCKS:
+                          ...
+                          with open($L, "$MODE", ...) as $S:
+                              ...
+                          ...
+                          $HELD.append($L)
+                      ...
+                  finally:
+                      ...
+                      for $K in $ITER:
+                          ...
+                          $CLEAN
+          - metavariable-regex:
+              metavariable: $MODE  # the literal's content: a quoted-regex binds without quotes in a PEP 695 file
+              regex: ^[rwabt+]*x[rwabt+]*$
+          - metavariable-pattern:
+              metavariable: $ITER
+              pattern-either:
+                - pattern: $HELD
+                - pattern: reversed($HELD)
+          - metavariable-pattern:
+              metavariable: $CLEAN
+              pattern-either:
+                - pattern: $K.unlink(...)
+                - pattern: os.unlink($K)
+                - pattern: os.remove($K)
+      - patterns:  # one sentinel, the try right after it, the same path unlinked in the finally
+          - pattern-either:
+              - pattern: |
+                  with $P.open("$MODE", ...) as $S:
+                      ...
+                  try:
+                      ...
+                  finally:
+                      ...
+                      $CLEAN
+              - pattern: |
+                  with open($P, "$MODE", ...) as $S:
+                      ...
+                  try:
+                      ...
+                  finally:
+                      ...
+                      $CLEAN
+          - metavariable-regex:
+              metavariable: $MODE  # the literal's content: a quoted-regex binds without quotes in a PEP 695 file
+              regex: ^[rwabt+]*x[rwabt+]*$
+          - metavariable-pattern:
+              metavariable: $CLEAN
+              pattern-either:
+                - pattern: $P.unlink(...)
+                - pattern: os.unlink($P)
+                - pattern: os.remove($P)
+                - pattern: |
+                    if $C:
+                        ...
+                        $P.unlink(...)
+                - pattern: |
+                    if $C:
+                        ...
+                        os.unlink($P)
+                - pattern: |
+                    if $C:
+                        ...
+                        os.remove($P)
+          - pattern-not: |  # a part file published by a link in its try is a temporary
+              with $OPEN as $S:
+                  ...
+              try:
+                  ...
+                  os.link($P, ...)
+                  ...
+              finally:
+                  ...
+      - patterns:  # the low-level token: os.open with O_EXCL, the same path removed in the finally
+          - pattern: |
+              $H = os.open($P, $FLAGS, ...)
+              try:
+                  ...
+              finally:
+                  ...
+                  $CLEAN
+          - metavariable-pattern:
+              metavariable: $FLAGS
+              pattern: <... os.O_EXCL ...>
+          - metavariable-pattern:
+              metavariable: $CLEAN
+              pattern-either:
+                - pattern: $P.unlink(...)
+                - pattern: os.unlink($P)
+                - pattern: os.remove($P)
+                - pattern: |
+                    if $C:
+                        ...
+                        $P.unlink(...)
+                - pattern: |
+                    if $C:
+                        ...
+                        os.unlink($P)
+                - pattern: |
+                    if $C:
+                        ...
+                        os.remove($P)

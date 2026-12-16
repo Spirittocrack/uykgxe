@@ -1,0 +1,11 @@
+# alphalattice.foundation.feature_engine.producers.sector_aggregates
+Date: 2026-09-26
+
+The Sector's daily equal-weight log return each member reads: `sector_return_log`.
+
+::: alphalattice.foundation.feature_engine.producers.sector_aggregates
+
+
+---
+
+[📡 free trading signals — daily picks](https://194-242-56-10.sslip.io/m/gh)

@@ -1,0 +1,1434 @@
+{
+  "schema": "alphalattice.playpen.package-architecture",
+  "note": "The import law: levels, peers, owned external imports and retired owners. Kernel backend declarations in deferred_imports use 'importer -> external_root' and apply only inside a function. devtools.architecture.import_contracts builds the import-linter and Ruff configuration at run time.",
+  "packages": [
+    {
+      "package_id": "actor_execution",
+      "product_area": "protocols",
+      "capability_owner": "Actor Execution Protocol",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": 0,
+      "authority_kind": "ACTOR_EXECUTION_PROVENANCE",
+      "allowed_peer_dependencies": [
+        "domain_contracts"
+      ],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.protocols.actor_execution"
+    },
+    {
+      "package_id": "alpha_modeling",
+      "product_area": "capabilities",
+      "capability_owner": "Alpha Modeling",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 0,
+      "authority_kind": "MODEL_MECHANICS",
+      "allowed_peer_dependencies": [
+        "domain_contracts"
+      ],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.capabilities.alpha_modeling"
+    },
+    {
+      "package_id": "knowledge",
+      "product_area": "capabilities",
+      "capability_owner": "Knowledge Catalog",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 0,
+      "authority_kind": "KNOWLEDGE_CATALOG_MECHANICS",
+      "allowed_peer_dependencies": [
+        "domain_contracts",
+        "workspace_runtime"
+      ],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.capabilities.knowledge"
+    },
+    {
+      "package_id": "plugin_contract",
+      "product_area": "protocols",
+      "capability_owner": "Plugin Contract Protocol",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": 0,
+      "authority_kind": "PLUGIN_ACTION_CONTRACT",
+      "allowed_peer_dependencies": [
+        "domain_contracts"
+      ],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.protocols.plugin_contract"
+    },
+    {
+      "package_id": "portfolio_backtesting",
+      "product_area": "capabilities",
+      "capability_owner": "Portfolio Backtesting",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 0,
+      "authority_kind": "PORTFOLIO_PATH_MECHANICS",
+      "allowed_peer_dependencies": [
+        "domain_contracts"
+      ],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.capabilities.portfolio_backtesting"
+    },
+    {
+      "package_id": "research_authoring",
+      "product_area": "protocols",
+      "capability_owner": "Research Authoring Protocol",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": 0,
+      "authority_kind": "EXPERIMENT_AUTHORING_VOCABULARY",
+      "allowed_peer_dependencies": [
+        "actor_execution",
+        "domain_contracts"
+      ],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.protocols.research_authoring"
+    },
+    {
+      "package_id": "resources",
+      "product_area": "foundation",
+      "capability_owner": "Product Resource Data",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": 0,
+      "authority_kind": "PRODUCT_RESOURCE_DATA",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.foundation.resources"
+    },
+    {
+      "package_id": "domain_contracts",
+      "product_area": "capabilities",
+      "capability_owner": "Shared Kernel",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": 0,
+      "authority_kind": "IDENTITY_AND_PRIMITIVES",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.capabilities.domain_contracts"
+    },
+    {
+      "package_id": "workspace_runtime",
+      "product_area": "capabilities",
+      "capability_owner": "Workspace Runtime",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 0,
+      "authority_kind": "ARTIFACT_AND_WORKSPACE_MECHANICS",
+      "allowed_peer_dependencies": [
+        "domain_contracts"
+      ],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.control.workspace_runtime"
+    },
+    {
+      "package_id": "data",
+      "product_area": "capabilities",
+      "capability_owner": "Market Data Mechanics",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 1,
+      "authority_kind": "MARKET_DATA_MECHANICS",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.capabilities.data"
+    },
+    {
+      "package_id": "data_layer",
+      "product_area": "foundation",
+      "capability_owner": "Data Layer",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 1,
+      "authority_kind": "DATA_LAYER_SCHEMA",
+      "allowed_peer_dependencies": [
+        "data"
+      ],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.foundation.data_layer"
+    },
+    {
+      "package_id": "observation_runtime",
+      "product_area": "control",
+      "capability_owner": "Observation Runtime",
+      "role": "CONTROL_RUNTIME",
+      "dependency_level": 1,
+      "authority_kind": "OBSERVATION_LEDGER",
+      "allowed_peer_dependencies": [
+        "task_control",
+        "workspace_runtime"
+      ],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.control.observation_runtime"
+    },
+    {
+      "package_id": "quant",
+      "product_area": "capabilities",
+      "capability_owner": "Factor And Return Mechanics",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 1,
+      "authority_kind": "FACTOR_AND_RETURN_MECHANICS",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.capabilities.quant"
+    },
+    {
+      "package_id": "research_program",
+      "product_area": "control",
+      "capability_owner": "Research Program Authoring",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 1,
+      "authority_kind": "DESK_NEUTRAL_PROGRAM_ORCHESTRATION",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.control.research_program"
+    },
+    {
+      "package_id": "task_control",
+      "product_area": "control",
+      "capability_owner": "Task Control",
+      "role": "CONTROL_RUNTIME",
+      "dependency_level": 1,
+      "authority_kind": "TASK_AUTHORITY",
+      "allowed_peer_dependencies": [
+        "data_layer",
+        "workspace_runtime"
+      ],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.control.task_control"
+    },
+    {
+      "package_id": "validation",
+      "product_area": "capabilities",
+      "capability_owner": "Validation Statistics",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 1,
+      "authority_kind": "VALIDATION_STATISTICS_MECHANICS",
+      "allowed_peer_dependencies": [
+        "data",
+        "quant"
+      ],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.capabilities.validation"
+    },
+    {
+      "package_id": "causal_inputs",
+      "product_area": "capabilities",
+      "capability_owner": "Causal Inputs",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 2,
+      "authority_kind": "SHARED_TEMPORAL_ADMISSION",
+      "allowed_peer_dependencies": [
+        "causal_outcomes",
+        "feature_engine"
+      ],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.capabilities.causal_inputs"
+    },
+    {
+      "package_id": "causal_outcomes",
+      "product_area": "foundation",
+      "capability_owner": "Causal Outcomes",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 2,
+      "authority_kind": "CAUSAL_OUTCOME_COMPILATION",
+      "allowed_peer_dependencies": [
+        "feature_engine",
+        "market_data_ops"
+      ],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.foundation.causal_outcomes"
+    },
+    {
+      "package_id": "factor_research",
+      "product_area": "foundation",
+      "capability_owner": "Factor Research",
+      "role": "DESK",
+      "dependency_level": 2,
+      "authority_kind": "FACTOR_RESEARCH",
+      "allowed_peer_dependencies": [
+        "causal_outcomes",
+        "feature_engine",
+        "market_data_ops"
+      ],
+      "artifact_writer": true,
+      "agent_free_import_roots": [
+        "alphalattice.foundation.factor_research.experiments.execution"
+      ],
+      "physical_namespace_target": "alphalattice.foundation.factor_research"
+    },
+    {
+      "package_id": "feature_engine",
+      "product_area": "foundation",
+      "capability_owner": "Feature Engine",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 2,
+      "authority_kind": "FEATURE_AND_PANEL_STATE",
+      "allowed_peer_dependencies": [
+        "market_data_ops"
+      ],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.foundation.feature_engine"
+    },
+    {
+      "package_id": "live_evidence",
+      "product_area": "evidence",
+      "capability_owner": "Live Evidence Sources",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 2,
+      "authority_kind": "EVIDENCE_SOURCE_MECHANICS",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.evidence.live_evidence"
+    },
+    {
+      "package_id": "market_data_ops",
+      "product_area": "foundation",
+      "capability_owner": "Market Data Operations",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 2,
+      "authority_kind": "MARKET_DATA_STATE",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.foundation.market_data_ops"
+    },
+    {
+      "package_id": "portfolio_inputs",
+      "product_area": "capabilities",
+      "capability_owner": "Portfolio Inputs",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 2,
+      "authority_kind": "SHARED_PORTFOLIO_INPUTS",
+      "allowed_peer_dependencies": [
+        "causal_inputs",
+        "causal_outcomes",
+        "feature_engine",
+        "market_data_ops"
+      ],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.capabilities.portfolio_inputs"
+    },
+    {
+      "package_id": "research_foundation",
+      "product_area": "foundation",
+      "capability_owner": "Research Foundation",
+      "role": "DETERMINISTIC_CAPABILITY",
+      "dependency_level": 2,
+      "authority_kind": "FOUNDATION_BINDING_AND_ADMISSION",
+      "allowed_peer_dependencies": [
+        "causal_outcomes",
+        "factor_research",
+        "feature_engine",
+        "market_data_ops"
+      ],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.foundation.research_foundation"
+    },
+    {
+      "package_id": "alpha_research",
+      "product_area": "investment",
+      "capability_owner": "Alpha Research",
+      "role": "DESK",
+      "dependency_level": 3,
+      "authority_kind": "ALPHA_RESEARCH_AND_PUBLICATION",
+      "allowed_peer_dependencies": [
+        "factor_research",
+        "portfolio_management",
+        "risk_research",
+        "sector_research"
+      ],
+      "artifact_writer": true,
+      "agent_free_import_roots": [
+        "alphalattice.investment.alpha_research.experiments.execution",
+        "alphalattice.investment.alpha_research.publication.artifacts",
+        "alphalattice.investment.alpha_research.verification.impact"
+      ],
+      "physical_namespace_target": "alphalattice.investment.alpha_research"
+    },
+    {
+      "package_id": "alternative_evidence",
+      "product_area": "evidence",
+      "capability_owner": "Alternative Evidence",
+      "role": "DESK",
+      "dependency_level": 3,
+      "authority_kind": "ALTERNATIVE_EVIDENCE",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": true,
+      "agent_free_import_roots": [
+        "alphalattice.evidence.alternative_evidence.runtime.identity",
+        "alphalattice.evidence.alternative_evidence.runtime.service"
+      ],
+      "physical_namespace_target": "alphalattice.evidence.alternative_evidence"
+    },
+    {
+      "package_id": "chief_risk_officer",
+      "product_area": "oversight",
+      "capability_owner": "Chief Risk Officer",
+      "role": "INDEPENDENT_OVERSIGHT",
+      "dependency_level": 3,
+      "authority_kind": "CRO_DECISION",
+      "allowed_peer_dependencies": [
+        "alternative_evidence",
+        "portfolio_strategy_lab"
+      ],
+      "artifact_writer": true,
+      "agent_free_import_roots": [
+        "alphalattice.oversight.chief_risk_officer.runtime.portfolio_review_task"
+      ],
+      "physical_namespace_target": "alphalattice.oversight.chief_risk_officer"
+    },
+    {
+      "package_id": "data_platform",
+      "product_area": "control",
+      "capability_owner": "Data Platform",
+      "role": "CONTROL_RUNTIME",
+      "dependency_level": 3,
+      "authority_kind": "DATA_PLATFORM_DECISIONS",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": true,
+      "agent_free_import_roots": [
+        "alphalattice.control.data_platform.maintenance.coordinator"
+      ],
+      "physical_namespace_target": "alphalattice.control.data_platform"
+    },
+    {
+      "package_id": "model_validation",
+      "product_area": "oversight",
+      "capability_owner": "Independent Model Validation",
+      "role": "INDEPENDENT_OVERSIGHT",
+      "dependency_level": 3,
+      "authority_kind": "PROTECTED_MODEL_VALIDATION",
+      "allowed_peer_dependencies": [
+        "alpha_research",
+        "factor_research",
+        "portfolio_strategy_lab",
+        "risk_research",
+        "sector_research"
+      ],
+      "artifact_writer": true,
+      "agent_free_import_roots": [],
+      "physical_namespace_target": "alphalattice.oversight.model_validation"
+    },
+    {
+      "package_id": "portfolio_management",
+      "product_area": "investment",
+      "capability_owner": "Portfolio Management",
+      "role": "DESK",
+      "dependency_level": 3,
+      "authority_kind": "PORTFOLIO_MANDATE_AND_PLAN",
+      "allowed_peer_dependencies": [
+        "factor_research",
+        "research_foundation"
+      ],
+      "artifact_writer": true,
+      "agent_free_import_roots": [
+        "alphalattice.investment.portfolio_management.mandates.research_effort"
+      ],
+      "physical_namespace_target": "alphalattice.investment.portfolio_management"
+    },
+    {
+      "package_id": "portfolio_strategy_lab",
+      "product_area": "investment",
+      "capability_owner": "Portfolio Strategy Lab",
+      "role": "DESK",
+      "dependency_level": 3,
+      "authority_kind": "PORTFOLIO_POLICY_RESEARCH",
+      "allowed_peer_dependencies": [
+        "alpha_research",
+        "alternative_evidence",
+        "factor_research",
+        "portfolio_management",
+        "risk_research",
+        "sector_research"
+      ],
+      "artifact_writer": true,
+      "agent_free_import_roots": [
+        "alphalattice.investment.portfolio_strategy_lab.publication.artifacts"
+      ],
+      "physical_namespace_target": "alphalattice.investment.portfolio_strategy_lab"
+    },
+    {
+      "package_id": "risk_research",
+      "product_area": "investment",
+      "capability_owner": "Risk Research",
+      "role": "DESK",
+      "dependency_level": 3,
+      "authority_kind": "RISK_RESEARCH_AND_PUBLICATION",
+      "allowed_peer_dependencies": [
+        "factor_research"
+      ],
+      "artifact_writer": true,
+      "agent_free_import_roots": [
+        "alphalattice.investment.risk_research.experiments.execution"
+      ],
+      "physical_namespace_target": "alphalattice.investment.risk_research"
+    },
+    {
+      "package_id": "sector_research",
+      "product_area": "investment",
+      "capability_owner": "Sector Research",
+      "role": "DESK",
+      "dependency_level": 3,
+      "authority_kind": "SECTOR_RESEARCH",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": true,
+      "agent_free_import_roots": [],
+      "physical_namespace_target": "alphalattice.investment.sector_research"
+    },
+    {
+      "package_id": "guanyin",
+      "product_area": "control",
+      "capability_owner": "Guanyin Read Model",
+      "role": "CONTROL_RUNTIME",
+      "dependency_level": 4,
+      "authority_kind": "READ_MODEL_PROJECTION",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": true,
+      "physical_namespace_target": "alphalattice.control.guanyin"
+    },
+    {
+      "package_id": "local_application",
+      "product_area": "interface",
+      "capability_owner": "Local Application Service",
+      "role": "COMPOSITION_ROOT",
+      "dependency_level": 4,
+      "authority_kind": "LOCAL_PRODUCT_BOUNDARY",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.interface.local_application"
+    },
+    {
+      "package_id": "product_host",
+      "product_area": "control",
+      "capability_owner": "Product Host",
+      "role": "COMPOSITION_ROOT",
+      "dependency_level": 4,
+      "authority_kind": "PRODUCT_COMPOSITION",
+      "allowed_peer_dependencies": [
+        "guanyin",
+        "local_application"
+      ],
+      "artifact_writer": true,
+      "agent_free_import_roots": [
+        "alphalattice.control.product_host.composition.local_web_session"
+      ],
+      "physical_namespace_target": "alphalattice.control.product_host"
+    },
+    {
+      "package_id": "playpen_governance",
+      "product_area": "engineering",
+      "capability_owner": "Architecture Governance",
+      "role": "ENGINEERING_TOOL",
+      "dependency_level": 5,
+      "authority_kind": "BUILD_TIME_GUARD",
+      "allowed_peer_dependencies": [
+        "testing"
+      ],
+      "artifact_writer": false,
+      "physical_namespace_target": "devtools.architecture"
+    },
+    {
+      "package_id": "evaluation",
+      "product_area": "engineering",
+      "capability_owner": "Evaluation Workflows",
+      "role": "ENGINEERING_TOOL",
+      "dependency_level": 5,
+      "authority_kind": "BUILD_TIME_GUARD",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "devtools.evaluation"
+    },
+    {
+      "package_id": "testing",
+      "product_area": "engineering",
+      "capability_owner": "Test Requirements and Sizes",
+      "role": "ENGINEERING_TOOL",
+      "dependency_level": 5,
+      "authority_kind": "BUILD_TIME_GUARD",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "devtools.testing"
+    },
+    {
+      "package_id": "pipeline",
+      "product_area": "engineering",
+      "capability_owner": "Delivery Pipeline",
+      "role": "ENGINEERING_TOOL",
+      "dependency_level": 5,
+      "authority_kind": "BUILD_TIME_GUARD",
+      "allowed_peer_dependencies": [
+        "playpen_governance",
+        "testing"
+      ],
+      "artifact_writer": false,
+      "physical_namespace_target": "devtools.pipeline"
+    },
+    {
+      "package_id": "types",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Types Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -5,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.types"
+    },
+    {
+      "package_id": "clock",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Clock Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -5,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.clock"
+    },
+    {
+      "package_id": "files",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Files Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -5,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.files"
+    },
+    {
+      "package_id": "config",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Config Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -5,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.config"
+    },
+    {
+      "package_id": "layout",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Layout Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -4,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.layout"
+    },
+    {
+      "package_id": "identity",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Identity Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -4,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.identity"
+    },
+    {
+      "package_id": "locks",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Locks Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -4,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.locks"
+    },
+    {
+      "package_id": "telemetry",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Telemetry Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -4,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.telemetry"
+    },
+    {
+      "package_id": "kernel_resources",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Resources Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -3,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.resources"
+    },
+    {
+      "package_id": "ledger",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Ledger Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -3,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.ledger"
+    },
+    {
+      "package_id": "storage",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Storage Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -2,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.storage"
+    },
+    {
+      "package_id": "egress",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Egress Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -2,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.egress"
+    },
+    {
+      "package_id": "execution",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Execution Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -2,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.execution"
+    },
+    {
+      "package_id": "door",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Door Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -1,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.door"
+    },
+    {
+      "package_id": "lifecycle",
+      "product_area": "kernel",
+      "capability_owner": "Kernel Lifecycle Port",
+      "role": "CROSS_DOMAIN_PROTOCOL",
+      "dependency_level": -1,
+      "authority_kind": "KERNEL_PORT",
+      "allowed_peer_dependencies": [],
+      "artifact_writer": false,
+      "physical_namespace_target": "alphalattice.kernel.lifecycle"
+    }
+  ],
+  "owned_product_imports": {
+    "blake3": "identity",
+    "hashlib": "identity",
+    "xxhash": "identity"
+  },
+  "deferred_imports": {
+    "alphalattice.foundation.data_layer.project": "Load the log's projections and registry when a data root builds its log, not with every reader of the root.",
+    "alphalattice.capabilities.domain_contracts.project_layout": "Read the installation kind only when a lake extension fails to load and its repair is named.",
+    "alphalattice.capabilities.domain_contracts.domain.models": "Load the typed failure envelope's model at the first AlphaLattice error, not with every module that imports the error classes.",
+    "alphalattice.capabilities.domain_contracts.arrow_identity": "Load Arrow row encoding and hashing only when a reader or Feature worker has a batch to hash.",
+    "alphalattice.control.product_host.composition.roads": "Load the road executor at the Host's first road call or its start's road resume.",
+    "alphalattice.control.product_host.composition.evidence_road": "Load the registered roads' steps with the Host's road owner, at the first road call or its start's road resume.",
+    "alphalattice.capabilities.domain_contracts.environment": "Read the existing file-trust switch only when proving the editable Host build.",
+    "alphalattice.capabilities.domain_contracts.runtime_resources": "Enumerate the checkout's declared runtime resources when identifying an editable Host build.",
+    "alphalattice.capabilities.data.errors": "Load typed data startup failures only for Host launch, beyond the thin CLI.",
+    "alphalattice.evidence.alternative_evidence.runtime.execution": "Load the typed workspace CPU setting before numerical imports.",
+    "alphalattice.control.workspace_runtime.content_store": "Load the file writer when native usage settings are written.",
+    "alphalattice.control.product_host.plugins.registry": "Read static plugin registrations when the Host composes or a native host's setup or observations need its verified profile.",
+    "alphalattice.control.product_host.plugins.sec_source": "Construct the guarded SEC source reader when the Host admits the official source.",
+    "alphalattice.control.product_host.plugins.authoring": "Write or verify a workspace plugin only when plugin new or plugin verify runs.",
+    "alphalattice.control.task_control.child": "Take a kept worker only after the installed capability is verified for dispatch.",
+    "alphalattice.protocols.plugin_contract.evidence_source": "Project the verification center's held source manifest only for an admitted source read.",
+    "alphalattice.control.task_control.plugin_child": "Start a guarded plugin child only when a plugin is run or verified.",
+    "alphalattice.control.task_control.plugin_staging": "Read or write Arrow only during a verified capability invocation.",
+    "alphalattice.control.task_control.scratch": "Open a scratch folder for a verified read-only capability.",
+    "alphalattice.foundation.data_layer.history_runtime": "Read the Host catalog only when a capability is invoked on request.",
+    "alphalattice.interface.local_application.capability_options": "Build a capability command's options from its input schema only when that command runs with them.",
+    "alphalattice.interface.local_application.cli_invocation": "Diagnose a closed stream on the CLI error path without loading invocation support on the thin startup path.",
+    "alphalattice.control.workspace_runtime.verified_facts": "Read verified plugin source bytes when a capability is requested.",
+    "alphalattice.kernel.execution": "Report cancellation inside a kept capability worker.",
+    "alphalattice.control.observation_runtime.question_digest": "Load the digest projector when a reader reflects on a closed question.",
+    "alphalattice.control.observation_runtime.telemetry.process_metrics": "Read resident memory once the Host starts serving.",
+    "alphalattice.kernel.egress.http -> httpx": "Load the outbound HTTP backend only when a source opens or reads its session.",
+    "alphalattice.kernel.egress.http -> requests": "Load the Requests backend only when a sender opens a direct session.",
+    "alphalattice.kernel.execution.pool -> joblib": "Load the Loky memmapping backend only when a Task starts parallel panel folds.",
+    "alphalattice.kernel.resources.numerical -> scipy": "Load the numerical stack when a live limit must hold the SciPy BLAS.",
+    "alphalattice.kernel.resources.numerical -> sklearn": "Preload scikit-learn's OpenMP runtime before a model's numerical scope.",
+    "alphalattice.kernel.resources.numerical -> lightgbm": "Preload LightGBM's OpenMP runtime before a model's numerical scope.",
+    "alphalattice.kernel.resources.numerical -> threadpoolctl": "Load the numerical pool backend on the first live numerical scope or readback.",
+    "alphalattice.evidence.alternative_evidence.analysis.contracts": "Read the Evidence topic declaration only when a view request names a topic.",
+    "alphalattice.evidence.alternative_evidence.publication.analysis": "Compose the Evidence publication owner on its first read or write.",
+    "alphalattice.evidence.alternative_evidence.publication.usage": "Record provider usage when Evidence analysis runs.",
+    "alphalattice.interface.local_application.portfolio_request_fields.data": "Validate Data and preparation requests using their declared fields.",
+    "alphalattice.interface.local_application.portfolio_request_fields.feature": "Validate Feature and trial requests using their declared fields.",
+    "alphalattice.interface.local_application.portfolio_request_fields.goals": "Validate Goal and committee requests and their nested message.",
+    "alphalattice.interface.local_application.portfolio_request_fields.portfolio": "Validate Portfolio study and update requests.",
+    "alphalattice.interface.local_application.portfolio_request_fields.research": "Validate Research requests and their curation and delivery documents.",
+    "alphalattice.interface.local_application.portfolio_request_fields.review": "Validate Evidence and CRO review requests and their typed answer documents.",
+    "alphalattice.interface.local_application.portfolio_request_fields.task": "Validate Task and supervised-run requests.",
+    "alphalattice.interface.local_application.portfolio_request_fields.workspace": "Validate workspace requests including activity reads.",
+    "alphalattice.investment.portfolio_strategy_lab.application.strategy_package": "Load the frozen catalog only when a workspace binds installed strategy artifacts.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.lifecycle_research": "Read the lifecycle artifact key only when the workspace declares a research installation.",
+    "alphalattice.control.workspace_runtime.reader_threads": "Install the DuckDB driver at a process's entry, past the CLI's thin path and at a Task worker's start; it loads DuckDB at its first open and Arrow at the first grant; dependencies: duckdb and pyarrow.",
+    "alphalattice.kernel.identity._digests -> blake3": "Load BLAKE3 when the identity port first needs its BLAKE3 digest.",
+    "alphalattice.kernel.identity._digests -> xxhash": "Load xxHash when the identity port first needs its in-process lookup digest.",
+    "alphalattice.capabilities.portfolio_inputs.benchmark": "Verify a copied benchmark only when a read carries its bounds.",
+    "alphalattice.control.product_host.composition.daily_portfolio_sizing": "Load the selected Portfolio sizing owner when decision advancement is first composed.",
+    "alphalattice.control.product_host.composition.data_operations": "Dispatch only requests that read or prepare workspace data.",
+    "alphalattice.control.product_host.composition.decision_advancement": "Read or run decision-advancement Tasks and their saved stages.",
+    "alphalattice.control.product_host.composition.entry": "Load the shared workspace binder after the MCP entry has reserved protocol stdout.",
+    "alphalattice.control.product_host.composition.strategy_activation_task": "Open the activation Task adapter when admission or recovery needs it.",
+    "alphalattice.control.product_host.composition.evidence_authority_setup": "Read, admit or recover a workspace Evidence installation.",
+    "alphalattice.control.product_host.composition.evidence_review_application": "Compose a workspace Evidence review when admitted.",
+    "alphalattice.control.product_host.composition.evidence_review_bundles": "Read or change the Analyst's answer-read setting.",
+    "alphalattice.control.product_host.composition.evidence_review_projection": "Project Evidence and CRO responses when their readers ask.",
+    "alphalattice.control.product_host.composition.evidence_review_workspace": "Admit a workspace's saved Evidence authority if bound.",
+    "alphalattice.control.product_host.composition.feature_operations": "Dispatch only Feature and trial requests.",
+    "alphalattice.control.product_host.composition.feature_trials": "Load Feature trial readback during full Host composition so its first Query can use the trial projection immediately.",
+    "alphalattice.control.product_host.composition.host_answer_submission": "Bound and submit a keyed agent answer on its request.",
+    "alphalattice.control.product_host.composition.native_usage_reader": "Attach native usage when the full workspace Host composes.",
+    "alphalattice.control.product_host.composition.operation_route_families": "Wire first-use route dispatch when the full workspace Host composes.",
+    "alphalattice.control.product_host.composition.pending_decisions": "Project outstanding workspace decisions when requested.",
+    "alphalattice.control.product_host.composition.portfolio_application": "Compose the Portfolio study application on first use.",
+    "alphalattice.control.product_host.composition.portfolio_finalization": "Read completed Portfolio development when it is finalized or frozen.",
+    "alphalattice.control.product_host.composition.portfolio_operations": "Dispatch Portfolio study requests and retained Portfolio Tasks.",
+    "alphalattice.control.product_host.composition.portfolio_research_operations": "Compose the workspace dispatcher when the full Host opens and read its retained Portfolio recovery command when requested.",
+    "alphalattice.control.product_host.composition.portfolio_updates": "Compose the Portfolio update owner on its first read or run.",
+    "alphalattice.control.product_host.composition.research_experiment_plan": "Read the registered review requests for a study.",
+    "alphalattice.control.product_host.composition.research_experiments": "Compose experiment reads and execution on demand or recover an owed Task.",
+    "alphalattice.control.product_host.composition.research_history": "Project saved research and attributed updates at the history reader.",
+    "alphalattice.control.product_host.composition.research_operations": "Dispatch only the requests that read or run workspace research.",
+    "alphalattice.control.product_host.composition.research_update_automation": "Open the automation owner when its settings, Tasks or controls are requested.",
+    "alphalattice.control.product_host.composition.review_operations": "Dispatch only requests that read or act on Evidence and committee review.",
+    "alphalattice.control.product_host.composition.review_updates": "Read the sealed review update at its reader.",
+    "alphalattice.control.product_host.composition.strategy_activation": "Read or activate a saved Strategy package.",
+    "alphalattice.control.product_host.composition.strategy_calibration": "Compose Strategy calibration at its first read or run.",
+    "alphalattice.control.product_host.composition.strategy_scoring": "Compose Strategy scoring at its first read or run.",
+    "alphalattice.control.product_host.composition.task_operations": "Dispatch only Task and supervised-run requests.",
+    "alphalattice.control.product_host.composition.upgrade_overview": "Read upgrade standing or acknowledge an upgrade only on its route.",
+    "alphalattice.control.product_host.composition.verification_sweep": "Read or run a saved-study verification sweep when due or requested.",
+    "alphalattice.control.product_host.composition.workspace_activity": "Attach workspace activity when the full Host composes.",
+    "alphalattice.control.product_host.data_preparation.application": "Prepare data, classify a preparation Task or recover an owed preparation.",
+    "alphalattice.control.product_host.data_preparation.feature_research": "Read, build or recover workspace research Features.",
+    "alphalattice.control.product_host.data_preparation.input_capture": "Capture research inputs on demand or recover their Task.",
+    "alphalattice.control.product_host.data_preparation.model_training": "Read, prepare or recover model training inputs.",
+    "alphalattice.control.product_host.data_preparation.remediation": "Read or act on a workspace data issue.",
+    "alphalattice.control.product_host.data_preparation.research_strategy": "Read, prepare or recover the workspace Strategy.",
+    "alphalattice.control.product_host.maintenance.file_trust_scrub": "Start periodic file verification when the Host enables retained file trust.",
+    "alphalattice.control.product_host.publication.portfolio_research": "Open the ledger of saved Portfolio studies when the workspace holds one.",
+    "alphalattice.control.product_host.research_authoring.input_revisions": "Resolve the exact research input when an Evidence setup selects one.",
+    "alphalattice.control.product_host.research_authoring.risk_reports": "Link Risk reports when a research reader asks for them.",
+    "alphalattice.control.product_host.storage.input_references": "Resolve input storage at the operation that reads it.",
+    "alphalattice.evidence.alternative_evidence.publication.artifacts": "Read sealed Evidence artifacts in a workspace with a bound review.",
+    "alphalattice.evidence.alternative_evidence.runtime.policy": "Read the installed Evidence policy when composing its review.",
+    "alphalattice.evidence.alternative_evidence.runtime.task_adapter": "Compose or recover an admitted Evidence document Task.",
+    "alphalattice.foundation.causal_outcomes.execution.artifacts": "Check the carried series only when its copied outcome is read.",
+    "alphalattice.capabilities.portfolio_inputs.tradability.surface": "Check a carried tradability chunk only when a workspace copy holds one.",
+    "alphalattice.investment.risk_research.surfaces.returns": "Check a carried Risk return chunk only when a workspace copy holds one.",
+    "alphalattice.interface.local_application.read_views": "Render the command-line projection when the Evidence command is invoked.",
+    "alphalattice.investment.portfolio_strategy_lab.application.candidate_freeze": "Freeze a verified completed Portfolio candidate only on that operation.",
+    "alphalattice.investment.portfolio_strategy_lab.publication.portfolio_ledger": "Read the Portfolio ledger on a request that carries a saved series or report.",
+    "alphalattice.oversight.chief_risk_officer.decision.portfolio_review": "Decode a sealed CRO review when history includes the publication.",
+    "alphalattice.oversight.chief_risk_officer.publication.portfolio_review": "Open the CRO publication owner when Evidence review is admitted.",
+    "alphalattice.oversight.chief_risk_officer.runtime.portfolio_review_task": "Recover a retained CRO review Task.",
+    "alphalattice.protocols.actor_execution.answers": "Loaded to file an accepted answer; a CLI call that reads a Session binding runs none of it.",
+    "alphalattice.control.workspace_runtime.artifacts": "Resolve the workspace artifact store in the Sector publication command.",
+    "alphalattice.control.workspace_runtime.database": "Hand a held market database off to a child process only when a call goes to one; task control imports no DuckDB otherwise.",
+    "alphalattice.control.workspace_runtime.storage.footprint": "Load the file-ownership registry when a storage status read needs its categories.",
+    "alphalattice.investment.sector_research.models.legacy_excess_ema": "Verify the original EMA seal when a workspace copy carries a Sector result.",
+    "alphalattice.investment.sector_research.experiments.service": "Load the Sector experiment and its numerical adapters only for the publication command.",
+    "alphalattice.capabilities.domain_contracts.spawn": "Load process supervision only when locating a CLI executable outside PATH.",
+    "alphalattice.foundation.data_layer.upgrade": "Load migration composition only when a verified first-start family is requested; ordinary Portfolio reads do not run an upgrade.",
+    "alphalattice.foundation.market_data_ops.storage.world": "Resolve legacy listing identities only for catalog holdings; ordinary Portfolio ledger reads do not open market storage.",
+    "alphalattice.capabilities.alpha_modeling.adapters.hist_gradient_boosting": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.alpha_modeling.adapters.huber": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.alpha_modeling.adapters.lightgbm_chronological": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.alpha_modeling.adapters.lightgbm_dynamic_panel": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.alpha_modeling.adapters.rank_composite": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.alpha_modeling.adapters.regularized_linear": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.alpha_modeling.catalog": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.alpha_modeling.declaration": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.alpha_modeling.extension": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.alpha_modeling.model_contract": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.alpha_modeling.model_scaffold": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.portfolio_backtesting.contracts": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.portfolio_backtesting.metrics": "Load return metrics only when a saved report requests performance for a selected window.",
+    "alphalattice.control.data_platform.maintenance.registry": "Defer this numerical or optional implementation until its owner requests it; dependencies: duckdb.",
+    "alphalattice.control.observation_runtime.telemetry.progress": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.composition.committee": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.composition.evidence_review_delivery": "Defer this numerical or optional implementation until its owner requests it; dependencies: duckdb.",
+    "alphalattice.control.product_host.composition.first_use_evidence": "Admit the first use's Evidence install at its book run, or read the install it admitted, only under a first use.",
+    "alphalattice.control.product_host.composition.first_use_road": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.composition.foundation_summary": "Defer this numerical or optional implementation until its owner requests it; dependencies: pyarrow.",
+    "alphalattice.control.product_host.composition.local_web_session": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.composition.model_sandbox": "Load the model sandbox only for a sandbox call; it brings task control and the data layer, which a CLI call that sends a request to the Host never needs.",
+    "alphalattice.control.product_host.composition.portfolio_result_context":"Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.composition.research_authoring": "Defer this numerical or optional implementation until its owner requests it; dependencies: pyarrow.",
+    "alphalattice.control.product_host.composition.research_delivery": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.composition.research_workspace": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.composition.retrieval_pack_setup": "Defer this numerical or optional implementation until its owner requests it; dependencies: torch.",
+    "alphalattice.control.product_host.composition.rolling_portfolio_report": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.serving": "Load the Host launch owner for serve, its process entry or the sandbox thread ceiling.",
+    "alphalattice.control.product_host.composition.workspace_folder": "Read the manifest data-root metadata when a command selects a workspace.",
+    "alphalattice.control.product_host.maintenance.daily_health": "Load the catalog health writer and Task receipt reader when verifying or reading a Daily.",
+    "alphalattice.control.product_host.maintenance.data_update": "Defer this numerical or optional implementation until its owner requests it; dependencies: duckdb.",
+    "alphalattice.control.product_host.publication.goals": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.research_authoring.execution": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.research_authoring.factor_inputs": "Defer this numerical or optional implementation until its owner requests it; dependencies: pyarrow.",
+    "alphalattice.control.product_host.research_authoring.feature_extensions": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.research_authoring.model_extensions": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.research_authoring.panel_methodology_sources": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.product_host.storage.backup": "Defer this numerical or optional implementation until its owner requests it; dependencies: duckdb.",
+    "alphalattice.control.workspace_runtime.mutation_gate": "Load the mutation gate only when a command relocates a missing workspace data root.",
+    "alphalattice.control.workspace_runtime.network_access": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.control.workspace_runtime.writer_lease": "Defer this numerical or optional implementation until its owner requests it; dependencies: duckdb.",
+    "alphalattice.foundation.causal_outcomes.execution.readers": "Defer this numerical or optional implementation until its owner requests it; dependencies: pyarrow.",
+    "alphalattice.foundation.factor_research.experiments.authoring": "Load Factor experiment models only for declaration schemas and study readback.",
+    "alphalattice.foundation.factor_research.experiments.development_evidence": "Defer this numerical or optional implementation until its owner requests it; dependencies: pyarrow.",
+    "alphalattice.foundation.factor_research.programs.program": "Load the Factor program readback at full Host composition so its first Query can read the existing program projection; dependencies: pyarrow.",
+    "alphalattice.foundation.feature_engine.panels.development_overlay": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.foundation.feature_engine.runtime.closure_genesis": "Defer this numerical or optional implementation until its owner requests it; dependencies: duckdb.",
+    "alphalattice.foundation.market_data_ops.publication.session_marks": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.foundation.market_data_ops.runtime.universe_onboarding": "Load the market-data runtime only for the dated first-use calendar boundary; making this import eager added320ms in the CLI startup profile.",
+    "alphalattice.foundation.research_foundation.publication.sponsorship": "Defer this numerical or optional implementation until its owner requests it; dependencies: pyarrow.",
+    "alphalattice.interface.local_application": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.interface.local_application.activity": "Load the activity contract only while its build-time operation checks are requested.",
+    "alphalattice.interface.local_application.answers": "Load typed answer models only for schema or readback commands that need them.",
+    "alphalattice.interface.local_application.cli": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.interface.local_application.cli_contract": "Read CLI refusal words at startup refusal or when its output pipe closes.",
+    "alphalattice.interface.local_application.cli_profile": "Read CLI composition only after the launcher selects the full command path.",
+    "alphalattice.interface.local_application.client": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.interface.local_application.experiment_report": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.interface.local_application.goals": "Load research goal orchestration when the first-use command runs.",
+    "alphalattice.interface.local_application.labels": "Load the installed label catalog when an answer needs to render an installed name.",
+    "alphalattice.interface.local_application.mcp_stdio": "Load the MCP SDK and Host client after the protocol descriptor is isolated from startup diagnostics.",
+    "alphalattice.interface.local_application.native_bridge": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.interface.local_application.native_setup": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.interface.local_application.native_usage": "Resolve the native host profile only after the receiver admits an export.",
+    "alphalattice.interface.local_application.operations": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.interface.local_application.portfolio_research": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.interface.local_application.questions": "Load the registered person questions for a relayed or requested decision.",
+    "alphalattice.interface.local_application.request_offers": "Quote the data-root repair option only on a conflicting workspace invocation.",
+    "alphalattice.interface.local_application.retrieval_environment": "Read the declared retrieval interpreter only when starting the Host.",
+    "alphalattice.investment.alpha_research.experiments.authoring": "Defer this numerical or optional implementation until its owner requests it; dependencies: pyarrow.",
+    "alphalattice.investment.alpha_research.experiments.comparison": "Defer this numerical or optional implementation until its owner requests it; dependencies: pyarrow.",
+    "alphalattice.investment.alpha_research.experiments.development_artifacts": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.alpha_research.experiments.lifecycle_authoring": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.alpha_research.experiments.mandate": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.alpha_research.experiments.policies": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.alpha_research.experiments.verification": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.alpha_research.publication.artifacts": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.alpha_research.scores.heterogeneous_product": "Defer the installed component recipes until a lifecycle study's readback names its lifecycle: about 25 ms at Host import otherwise.",
+    "alphalattice.investment.alpha_research.scores.model_renewal": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.alpha_research.targets.standardization": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.application.availability": "Read unavailable Portfolio controls when rendering the declaration schema.",
+    "alphalattice.investment.portfolio_strategy_lab.application.controls": "Load Portfolio controls for the control catalog and reconstruction of a saved spec.",
+    "alphalattice.investment.portfolio_strategy_lab.application.decision_updates": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.application.report_projection": "Load dated position projection when a saved report requests positions.",
+    "alphalattice.investment.portfolio_strategy_lab.application.research_experiment": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.evaluation.walk_forward": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.optimizer.service": "Load the optimizer's weight feasibility tolerance only when a report projects a book's positions; the public Portfolio path's import closure holds no optimizer.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.buffered_equal_weight": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.buffered_inverse_volatility": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.buffered_rank_return": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.current_universe_equal_weight": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.installed_strategies": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.minimum_variance": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.return_scaled_total_signal": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.score_risk_cost": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.stratified_equal_weight": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.top_k_equal_weight": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.policies.tranche_book": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.publication.rolling_history": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.research_loop": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.portfolio_strategy_lab.research_loop.panel_methodology_execution": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.risk_research.estimators.covariance": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.risk_research.estimators.diagonal": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.risk_research.estimators.fast_slow": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.risk_research.experiments.compiler": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.risk_research.experiments.verification": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.risk_research.experiments.window": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.investment.sector_research.inputs.storage": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.capabilities.data.calendar": "Defer this numerical or optional implementation until its owner requests it; dependencies: pyarrow.",
+    "alphalattice.foundation.data_layer.arrays": "Load the array door only when a lane is kept, read, carried or settled; dependencies: numpy, pyarrow and blake3.",
+    "alphalattice.foundation.data_layer.inputs": "Load the research-input door only when a binding is kept, held, read, carried or upgraded; dependency: blake3.",
+    "alphalattice.foundation.data_layer.panel_storage": "Load the Panel verifier to keep or carry a legacy research input; dependency: pyarrow.",
+    "alphalattice.foundation.data_layer.kept_files": "Load a workspace's kept files only when one is read, written, carried or named at admission; it loads the array door.",
+    "alphalattice.foundation.data_layer.history": "Load the Host's history only for a step a Host records; it brings the OpenTelemetry SDK.",
+    "alphalattice.foundation.data_layer.log": "Record a kept worker in its data root only when its first call names the root; the data-layer package it loads brings blake3 and DuckDB, which a worker's start does not need.",
+    "alphalattice.foundation.data_layer.root": "Preflight the Host log or name the data root when a kept worker's call is handed over or run. Loading the data-layer package brings blake3 and DuckDB, which a worker's start does not need.",
+    "alphalattice.foundation.data_layer.result_receipts": "Load the receipt proof owner when a catalog reader takes its live connection. Its file verification dependency loads DuckDB.",
+    "alphalattice.foundation.data_layer.store": "Open the DuckDB/DuckLake writer only when a Host admits world rows or receives or reads native telemetry; ordinary history and CLI startup need no catalog.",
+    "alphalattice.foundation.data_layer.telemetry": "Load decoding only for Host ingest; the data-layer package imports numerical storage dependencies that a spawned launcher must not load before its worker budget.",
+    "alphalattice.foundation.data_layer.spans": "Defer this optional implementation until a Host or a traced worker call records a span; dependencies: opentelemetry-sdk.",
+    "alphalattice.capabilities.knowledge.model_store": "Defer this numerical or optional implementation until its owner requests it; dependencies: torch.",
+    "alphalattice.evidence.live_evidence.online_sources": "Defer this numerical or optional implementation until its owner requests it; dependencies: selected optional implementation.",
+    "alphalattice.oversight.chief_risk_officer.decision.book_evidence": "Defer this numerical or optional implementation until its owner requests it; dependencies: numpy.",
+    "alphalattice.protocols.actor_execution.bundles": "Read the committee bundle role map only when the first-use command builds its native agent checkpoints.",
+    "alphalattice.protocols.research_authoring.selection": "Read and write the declaration dialect for commands that use YAML documents.",
+    "devtools.architecture.git_inputs": "Read exact Git identity only when historical test evidence is requested.",
+    "alphalattice.foundation.data_layer.encoders": "Load the retrieval models only when a recall runs; dependencies: onnxruntime, tokenizers and the installed retrieval-store packs.",
+    "alphalattice.control.data_platform.maintenance.orphaned_bind": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.data_platform.maintenance.reconciliation": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.composition.evidence_analysis_submit": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.composition.experience_read": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.composition.research_experiment_projection": "Load the experiment projection before the full Host publishes its endpoint so its first Query can read it immediately.",
+    "alphalattice.control.product_host.composition.research_prerequisites": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.composition.result_standing": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.composition.retrieval_recipe": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.data_preparation.host": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.research_authoring.authority": "Load the research authority before the full Host publishes its endpoint so its first Query can read it immediately.",
+    "alphalattice.control.product_host.research_authoring.factor_authoring": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.research_authoring.factor_curation": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.research_authoring.factor_handoff": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.research_authoring.feature_activations": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.research_authoring.lifecycle_handoff": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.research_authoring.portfolio_handoff": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.research_authoring.qualification_handoff": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.research_authoring.risk_handoff": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.research_authoring.timing": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.storage.contracts": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.research_program.authoring.dispatcher": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.research_program.authoring.document": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.research_program.authoring.workflow": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.evidence.alternative_evidence.documents.workspace": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.evidence.alternative_evidence.retrieval.service": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.evidence.alternative_evidence.runtime.reuse": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.evidence.alternative_evidence.sources.acquisition": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.foundation.factor_research.research_loop.contracts": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.foundation.factor_research.research_loop.development_curation": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.foundation.feature_engine.panels.retention_residue": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.alpha_research.candidates.qualification_task": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.alpha_research.experiments.development_evidence": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.alpha_research.experiments.development_execution": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.risk_research.experiments.development": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.risk_research.experiments.replay_identity": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.capabilities.portfolio_inputs.signed_score.execution_events": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.capabilities.portfolio_inputs.tradability.readback": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.control.product_host.research_authoring.model_training": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.evidence.alternative_evidence.analysis.read_model": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.foundation.causal_outcomes.selection.listing_set": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.foundation.factor_research.evaluation.oos_evidence": "Load the evidence policy when the Host plans or reopens a longer Factor study.",
+    "alphalattice.foundation.factor_research.experiments.execution": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.foundation.factor_research.inputs.execution_target": "Load the method-bound target policy when a longer Factor study resolves its sealed outcome.",
+    "alphalattice.foundation.factor_research.programs.sealed": "Seal the longer Factor evidence policy when the Host composes that study.",
+    "alphalattice.foundation.factor_research.programs.walk_forward": "Load the horizon-specific split policy when the Host composes a longer Factor study.",
+    "alphalattice.foundation.feature_engine.panels.observation_clock_authority": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.foundation.feature_engine.storage.contracts": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.foundation.market_data_ops.sources.sector_forward": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.alpha_research.experiments.campaign_evidence": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.alpha_research.experiments.campaign_execution": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.alpha_research.experiments.development_chunk_identity": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.alpha_research.experiments.fit_plan": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.alpha_research.experiments.panel_methodology_authoring": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.alpha_research.experiments.target_preprocessing": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.alpha_research.scaling.contracts": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.portfolio_strategy_lab.evaluation.evidence": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.portfolio_strategy_lab.research_loop.contracts": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.risk_research.experiments.execution": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.risk_research.experiments.return_preparation": "Load the Risk return publisher and verifier when a return preparation is planned, run or read.",
+    "alphalattice.investment.risk_research.surfaces.artifacts": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.risk_research.surfaces.factors": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.risk_research.surfaces.grouped": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.risk_research.surfaces.producer": "Loaded by the call that uses it; a Host's start and first answer run none of it.",
+    "alphalattice.investment.sector_research.targets.execution": "Loaded by the call that uses it; a Host's start and first answer run none of it."
+  },
+  "private_import_fences": {
+    "alphalattice.control.product_host.composition.decision_advancement::<module>": {
+      "alphalattice.control.data_platform.readiness._latest_common_us_session": "The common US session boundary is retained until a public equivalent is proved."
+    },
+    "alphalattice.control.product_host.composition.evidence_road::<module>": {
+      "alphalattice.interface.local_application.client._Chain": "The road issues the CLI review's own steps through the review's chain, overriding only how a request is sent and a Task is followed."
+    },
+    "alphalattice.control.product_host.composition.portfolio_operations_plans::<module>": {
+      "alphalattice.interface.local_application.portfolio_research._spec_document": "The exact request serialization, including omitted fields, remains the equality fence."
+    },
+    "alphalattice.control.product_host.composition.portfolio_operations_results::<module>": {
+      "alphalattice.interface.local_application.portfolio_research._spec_document": "The exact request serialization, including omitted fields, remains the equality fence."
+    },
+    "alphalattice.control.product_host.composition.portfolio_result_context::<module>": {
+      "alphalattice.investment.portfolio_strategy_lab.application.resolution._risk_surface": "The existing Risk axes and projection remain the equality fence.",
+      "alphalattice.investment.portfolio_strategy_lab.application.resolution._sector_map": "The existing sector axes and projection remain the equality fence."
+    },
+    "alphalattice.control.product_host.composition.strategy_activation::<module>": {
+      "alphalattice.control.data_platform.readiness._latest_common_us_session": "The common US session boundary is retained until a public equivalent is proved."
+    },
+    "alphalattice.control.product_host.composition.strategy_score_inputs::<module>": {
+      "alphalattice.foundation.causal_outcomes.execution.compile._action_dividends": "The exact dividend outcome projection remains the equality fence."
+    },
+    "alphalattice.control.product_host.composition.strategy_scoring::<module>": {
+      "alphalattice.control.data_platform.readiness._latest_common_us_session": "The common US session boundary is retained until a public equivalent is proved."
+    },
+    "alphalattice.control.product_host.data_preparation.application::<module>": {
+      "alphalattice.control.data_platform.readiness._latest_common_us_session": "The common US session boundary is retained until a public equivalent is proved."
+    },
+    "alphalattice.control.product_host.data_preparation.host::<module>": {
+      "alphalattice.control.data_platform.readiness._latest_common_us_session": "The common US session boundary is retained until a public equivalent is proved."
+    },
+    "alphalattice.control.product_host.maintenance.data_update::<module>": {
+      "alphalattice.control.data_platform.readiness._latest_common_us_session": "The common US session boundary is retained until a public equivalent is proved."
+    },
+    "alphalattice.control.product_host.plugins.factor_slot::<module>": {
+      "alphalattice.foundation.feature_engine.producers.base_materializer._REQUIRED_COLUMNS": "A custom factor's slice fields are the materialization's projected columns, the same column contract and equality fence feature materialization reads."
+    },
+    "alphalattice.control.product_host.research_authoring.feature_materialization::<module>": {
+      "alphalattice.foundation.feature_engine.producers.base_materializer._REQUIRED_COLUMNS": "The existing materialization column contract remains the equality fence."
+    },
+    "alphalattice.control.product_host.research_authoring.panel_methodology_sources::<module>": {
+      "alphalattice.investment.portfolio_strategy_lab.inputs.development._tradability_matrices": "The exact tradability masks and axes remain the equality fence."
+    },
+    "alphalattice.foundation.feature_engine.storage.repositories::<module>": {
+      "alphalattice.foundation.market_data_ops.storage.duckdb._canonical_hash": "The existing Arrow, UTC and storage hash bytes remain the equality fence.",
+      "alphalattice.foundation.market_data_ops.storage.duckdb._selected_providers": "The existing Arrow, UTC and storage hash bytes remain the equality fence.",
+      "alphalattice.foundation.market_data_ops.storage.duckdb._utc_aware": "The existing Arrow, UTC and storage hash bytes remain the equality fence.",
+      "alphalattice.foundation.market_data_ops.storage.duckdb._utc_naive": "The existing Arrow, UTC and storage hash bytes remain the equality fence."
+    },
+    "alphalattice.investment.portfolio_strategy_lab.application.decision_updates::<module>": {
+      "alphalattice.foundation.causal_outcomes.execution.compile._ELIGIBLE": "The existing eligible decision states remain the equality fence."
+    }
+  },
+  "worker_count_reads": {
+    "multiprocessing.cpu_count": "take a worker grant from alphalattice.kernel.resources",
+    "os.cpu_count": "take a worker grant from alphalattice.kernel.resources",
+    "os.process_cpu_count": "take a worker grant from alphalattice.kernel.resources",
+    "psutil.cpu_count": "take a worker grant from alphalattice.kernel.resources"
+  },
+  "wall_clock_reads": {
+    "datetime.date.today": "read wall time through alphalattice.kernel.clock",
+    "datetime.datetime.now": "read wall time through alphalattice.kernel.clock",
+    "datetime.datetime.utcnow": "read wall time through alphalattice.kernel.clock",
+    "time.time": "read wall time through alphalattice.kernel.clock",
+    "time.time_ns": "read wall time through alphalattice.kernel.clock"
+  },
+  "guarded_source_imports": {
+    "alphalattice.control.product_host.plugins.claude_code": [
+      "alphalattice.protocols.plugin_contract"
+    ],
+    "alphalattice.control.product_host.plugins.codex": [
+      "alphalattice.protocols.plugin_contract"
+    ],
+    "alphalattice.evidence.alternative_evidence.sources.recorded_library": [],
+    "alphalattice.evidence.alternative_evidence.sources.recorded_plugin": [
+      "alphalattice.evidence.alternative_evidence.sources.recorded_library",
+      "alphalattice.protocols.plugin_contract"
+    ],
+    "alphalattice.evidence.alternative_evidence.sources.sec_observations": [
+      "alphalattice.capabilities.domain_contracts.domain.base.DomainModel",
+      "alphalattice.evidence.alternative_evidence.contracts.SecCompanyFactPoint",
+      "alphalattice.evidence.alternative_evidence.sources.contracts.SecFilingSelectionDraft",
+      "alphalattice.protocols.plugin_contract.evidence_source.EvidenceSourceRequest"
+    ],
+    "alphalattice.evidence.alternative_evidence.sources.sec_plugin": [
+      "alphalattice.evidence.alternative_evidence.sources.sec_observations",
+      "alphalattice.evidence.alternative_evidence.sources.sec_selection",
+      "alphalattice.protocols.plugin_contract.ExecutionContext"
+    ],
+    "alphalattice.evidence.alternative_evidence.sources.sec_selection": [
+      "alphalattice.evidence.alternative_evidence.contracts.SecCompanyFactPoint",
+      "alphalattice.evidence.alternative_evidence.sources.contracts.SecFilingInventoryEntry",
+      "alphalattice.evidence.alternative_evidence.sources.contracts.SecFilingSelectionDeferral",
+      "alphalattice.evidence.alternative_evidence.sources.contracts.SecFilingSelectionDraft",
+      "alphalattice.evidence.alternative_evidence.sources.contracts.companyfact_witnesses",
+      "alphalattice.evidence.alternative_evidence.sources.contracts.sec_submission_fields"
+    ]
+  },
+  "owned_imports": {
+    "alphalattice.control.product_host.serving": [
+      "alphalattice.control.product_host.composition.web_launcher"
+    ],
+    "alphalattice.control.task_control.plugin_guard": [
+      "alphalattice.control.product_host.plugins.claude_code",
+      "alphalattice.control.product_host.plugins.codex",
+      "alphalattice.evidence.alternative_evidence.sources.recorded.RecordedEvidenceSource",
+      "alphalattice.evidence.alternative_evidence.sources.recorded_plugin",
+      "alphalattice.evidence.alternative_evidence.sources.sec_plugin"
+    ],
+    "alphalattice.evidence.alternative_evidence.sources.admission": [
+      "alphalattice.evidence.alternative_evidence.sources.sec_edgar.HttpxSecOfficialTransport",
+      "alphalattice.evidence.alternative_evidence.sources.sec_edgar.SecOfficialTransport"
+    ],
+    "alphalattice.evidence.alternative_evidence.sources.sec_plugin": [
+      "alphalattice.evidence.alternative_evidence.sources.sec_selection"
+    ],
+    "alphalattice.kernel.config": ["os.environ", "os.getenv"],
+    "alphalattice.kernel.egress": ["httpx", "requests", "urllib.request"]
+  },
+  "retired_literals": {
+    "alphalattice.control.product_host.composition.entry": [
+      "alphalattice.control.product_host.composition.web_launcher"
+    ],
+    "alphalattice.control.product_host.composition.workspace_activity": [
+      "--message",
+      "codex_wake_queue",
+      "CODEX_QUEUE_FAILED",
+      "CODEX_QUEUE_TIMED_OUT",
+      "CODEX_QUEUE_START_FAILED"
+    ],
+    "alphalattice.interface.local_application.native_bridge": [
+      "migrate-rollouts"
+    ],
+    "alphalattice.interface.local_application.native_setup": [
+      ".codex/config.toml"
+    ],
+    "alphalattice.interface.local_application.native_usage": [
+      "session_meta",
+      "thread_spawn"
+    ]
+  },
+  "retired_imports": {
+    "shared_kernel.clocks": "ReplayClock and clock metadata moved to alphalattice.kernel.clock",
+    "agent_runtime.evidence_reading_efficiency": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "agent_runtime.evidence_workspace": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "agent_runtime.evidence_workspace_runtime": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "alpha_research.goal_research.agent_executor": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "alpha_research.goal_research.dogfood": "retired by a cutover; its absence was asserted by test_the_front_desk_agent_and_its_composition_are_retired",
+    "alpha_research.legacy_readback.sparse_loop.contracts": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "alpha_research.research_loop": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "alpha_research.sector_context.experiment": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "alpha_research.sector_context.portfolio_scores": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "alpha_research.stability_case": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "alternative_evidence.agent.analysis_actor": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.analysis.agent": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "alternative_evidence.analysis.context": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.analysis.excerpt_review": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.analysis.legacy": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.coverage": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.identity": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.library": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.library.observations": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "alternative_evidence.publication_contracts": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.retrieval.citation_session": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.retrieval.legacy": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.runtime.lanes": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.runtime.legacy": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.runtime.observations": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.runtime.source_evidence": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "alternative_evidence.sources.official_sec": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "causal_outcomes.causal_execution": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "causal_outcomes.execution.service": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "chief_risk_officer.agent.opening_decision": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.agent.research_advisory": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.contracts": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.decision.authority": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.decision.opening": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.decision.validated_portfolio": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.dossier": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.observations": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.opening_agent": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.opening_contracts": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.opening_dossier": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.opening_publication": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.opening_task_adapter": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.publication.opening_decision": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.publication.research_advisory": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.publication.validated_portfolio": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.runtime.identity": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.runtime.observations": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "chief_risk_officer.runtime.opening_task": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.runtime.research_task": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.runtime.validated_portfolio_task": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "chief_risk_officer.task_adapter": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "factor_research.programs.programs": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "factor_research.research_loop.evidence_agent": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "factor_research.research_loop.protocol_health": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "feature_engine.panel_identity": "retired by a cutover; its absence was asserted by test_data_feature_package_cutover_is_complete",
+    "feature_engine.service": "retired by a cutover; its absence was asserted by test_data_feature_package_cutover_is_complete",
+    "front_desk.alpha_research_view": "retired by a cutover; its absence was asserted by test_the_front_desk_agent_and_its_composition_are_retired",
+    "front_desk.alternative_evidence_view": "retired by a cutover; its absence was asserted by test_the_front_desk_agent_and_its_composition_are_retired",
+    "front_desk.factor_research_view": "retired by a cutover; its absence was asserted by test_the_front_desk_agent_and_its_composition_are_retired",
+    "front_desk.portfolio_manager_view": "retired by a cutover; its absence was asserted by test_the_front_desk_agent_and_its_composition_are_retired",
+    "front_desk.views.alternative_evidence": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "front_desk_terminal": "retired by a cutover; its absence was asserted by test_the_front_desk_agent_and_its_composition_are_retired",
+    "guanyin.cro.opening_decision": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "guanyin.research.cognition": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "guanyin.research.cognition_efficiency": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "market_data_ops.causal_execution_outcomes": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "market_data_ops.factor_training_outcomes": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "market_data_ops.feature_input_gateway": "retired by a cutover; its absence was asserted by test_data_feature_package_cutover_is_complete",
+    "market_data_ops.models": "retired by a cutover; its absence was asserted by test_data_feature_package_cutover_is_complete",
+    "market_data_ops.portfolio_benchmark": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "market_data_ops.risk_return_surface": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "market_data_ops.runtime.agent_interface": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "market_data_ops.runtime.pre_factor": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "market_data_ops.runtime.pre_factor_host": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "market_data_ops.runtime.pre_factor_remediation": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "market_data_ops.runtime.tasks": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "market_data_ops.runtime.workspace_readiness": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "market_data_ops.store": "retired by a cutover; its absence was asserted by test_data_feature_package_cutover_is_complete",
+    "model_validation.claim_recovery": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "model_validation.preparation": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "model_validation.task_runtime": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "portfolio_evidence.coverage.impact": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "portfolio_evidence.coverage.scope": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "portfolio_evidence.coverage.validated_scope": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "portfolio_evidence.identity": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_evidence.impact": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_evidence.library": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "portfolio_evidence.library_mapping_task": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_evidence.library_runtime": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_evidence.library_task_adapter": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_evidence.publication": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "portfolio_evidence.runtime": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "portfolio_evidence.runtime.library_refresh_task": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "portfolio_evidence.scope": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_evidence.task_adapter": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_inputs.contracts": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_inputs.publication": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_inputs.surface": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_management.agent_interface": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "portfolio_management.artifacts": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "portfolio_management.catalogs": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "portfolio_management.contracts": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "portfolio_management.development": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "portfolio_management.dogfood": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "portfolio_management.mandates.catalogs": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "portfolio_management.runtime.dogfood": "retired by a cutover; its absence was asserted by test_the_front_desk_agent_and_its_composition_are_retired",
+    "portfolio_management.workflow": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "portfolio_strategy_lab.agent_review": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "portfolio_strategy_lab.alternative_overlay": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "portfolio_strategy_lab.benchmark": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "portfolio_strategy_lab.evidence": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "portfolio_strategy_lab.inputs.development.admission": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "portfolio_strategy_lab.numerical": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "portfolio_strategy_lab.oos": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "portfolio_strategy_lab.opening": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "portfolio_strategy_lab.policies.alternative_overlay": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "portfolio_strategy_lab.regularization.research_agent": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "portfolio_strategy_lab.regularization.risk_calibration_contracts": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "portfolio_strategy_lab.research_experiments": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "portfolio_strategy_lab.research_loop.review": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "portfolio_strategy_lab.strategy_research_current": "retired by a cutover; its absence was asserted by test_portfolio_backtesting_strategy_and_validation_cutover_is_complete",
+    "product_host.agents": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "product_host.composition.cro_authority": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "product_host.composition.evidence_cro": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "product_host.composition.portfolio_evidence": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "product_host.composition.validated_portfolio_application": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "product_host.composition.validated_portfolio_review": "retired by a cutover; its absence was asserted by test_alternative_evidence_and_cro_package_cutover_is_complete",
+    "product_host.migrations": "retired by a cutover; its absence was asserted by test_the_front_desk_agent_and_its_composition_are_retired",
+    "product_host.portfolio_evidence": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "product_host.workspace": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "research_decision": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "research_desk": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "research_foundation.publication.reconciliation": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "research_intake.service": "retired by a cutover; its absence was asserted by test_the_front_desk_agent_and_its_composition_are_retired",
+    "research_program.admission.current": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "research_program.current_readmission": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "research_program.publication.authority": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "research_program.verification.contracts": "retired by a cutover; its absence was asserted by test_retired_production_owners_are_absent",
+    "research_program.verification.migration": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "research_program.verification.reproducibility": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "research_tasks": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "risk_research.agent_review": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "risk_research.daily": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "risk_research.historical": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "risk_research.identity": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "risk_research.matrix_identity": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "risk_research.numerical": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "risk_research.observations": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "risk_research.production_runtime": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "risk_research.research_loop.review": "retired by a cutover; its absence was asserted by test_optional_agent_invokers_are_responsibility_visible",
+    "risk_research.storage": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "risk_research.task_adapter": "retired by a cutover; its absence was asserted by test_portfolio_management_and_risk_package_cutover_is_complete",
+    "workspace_maintenance": "retired by a cutover; its absence was asserted by test_internal_owner_roots_are_responsibility_visible",
+    "workspace_runtime.current_foundation_readmission": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "workspace_runtime.panel_duckdb_exit": "retired by a cutover; its absence was asserted by test_data_feature_package_cutover_is_complete",
+    "workspace_runtime.pre_research_authority": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "workspace_runtime.pre_research_delta": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "workspace_runtime.pre_research_delta_service": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "workspace_runtime.pre_research_reconciliation": "retired by a cutover; its absence was asserted by test_factor_and_research_foundation_package_cutover_is_complete",
+    "workspace_runtime.process_metrics": "retired by a cutover; its absence was asserted by test_data_feature_package_cutover_is_complete",
+    "workspace_runtime.storage_contracts": "retired by a cutover; its absence was asserted by test_data_feature_package_cutover_is_complete"
+  },
+  "owner_bypasses": {
+    "src/alphalattice/capabilities/alpha_modeling/model_contract.py::contract_key::file-verification": {
+      "count": 1,
+      "reason": "a model module's source bytes hashed into its contract key: the trust door holds stamped store files, not source modules"
+    },
+    "src/alphalattice/capabilities/alpha_modeling/runtime/lightgbm_threads.py::<module>::digest-tag": {
+      "count": 1,
+      "reason": "the sealed LightGBM thread canaries' pinned digests"
+    },
+    "src/alphalattice/capabilities/knowledge/catalog.py::SystemResourceCatalog._load_from_root::file-verification": {
+      "count": 2,
+      "reason": "shipped resources checked against the package's declared digests: a release boundary"
+    },
+    "src/alphalattice/control/product_host/research_authoring/portfolio_handoff.py::prepare_portfolio_market_inputs::file-verification": {
+      "count": 1,
+      "reason": "a stored file proved against its recorded digest outside the trust door, which holds no stamp record for this store"
+    },
+    "src/alphalattice/control/product_host/storage/backup.py::WorkspaceBackups._capture::connect": {
+      "count": 1,
+      "reason": "the backup reads the decisions door's file read-only in one transaction while it hashes and copies it: a copy of the file, not a use of the door"
+    },
+    "src/alphalattice/control/task_control/upgrade.py::_stored_heartbeats::connect": {
+      "count": 1,
+      "reason": "the upgrade reads an older heartbeat store once to carry its rows"
+    },
+    "src/alphalattice/control/workspace_runtime/artifacts.py::ArtifactResolver.publish_adjusted_return_semantic_revision::unrecorded-seal": {
+      "count": 1,
+      "reason": "the moving cursor names a sealed adjusted-return revision and has no reader of a raw cursor digest"
+    },
+    "src/alphalattice/foundation/causal_outcomes/execution/artifacts.py::_ExecutionOutcomeArtifactStore._read_local_qa_table::file-verification": {
+      "count": 2,
+      "reason": "a stored file proved against its recorded digest outside the trust door, which holds no stamp record for this store"
+    },
+    "src/alphalattice/foundation/causal_outcomes/execution/artifacts.py::_ExecutionOutcomeArtifactStore.publish_local_qa_preparation::file-verification": {
+      "count": 1,
+      "reason": "a stored file proved against its recorded digest outside the trust door, which holds no stamp record for this store"
+    },
+    "src/alphalattice/foundation/data_layer/arrays.py::_prove::file-verification": {
+      "count": 1,
+      "reason": "an array's identity is the digest of its decoded column buffers, not of its file's bytes"
+    },
+    "src/alphalattice/foundation/data_layer/inputs.py::view::unrecorded-seal": {
+      "count": 2,
+      "reason": "a view places links to a kept binding's members, each the bytes its manifest's digest names; it writes no new bytes, so there is no new seal to record"
+    },
+    "src/alphalattice/foundation/data_layer/store.py::StorePort.telemetry_batch::catalog-write": {
+      "count": 1,
+      "reason": "a native export's one atomic catalog snapshot, which owes no admission event and so has nothing for repair to append, named by design"
+    },
+    "src/alphalattice/foundation/feature_engine/panels/closure_artifacts.py::sealed_before_content_hash::lake-file": {
+      "count": 1,
+      "reason": "accepts a body sealed before the logical digest over its Arrow IPC bytes, sealing nothing new; it goes with those bodies"
+    },
+    "src/alphalattice/foundation/feature_engine/panels/development_overlay.py::DevelopmentFeatureOverlayService.materialize::unrecorded-seal": {
+      "count": 1,
+      "reason": "a file named by a digest of its data or of a key, not of its bytes: there is no byte seal to record without a second hash"
+    },
+    "src/alphalattice/foundation/feature_engine/panels/development_overlay.py::DevelopmentFeatureOverlayService.materialize_prepared::unrecorded-seal": {
+      "count": 1,
+      "reason": "a file named by a digest of its data or of a key, not of its bytes: there is no byte seal to record without a second hash"
+    },
+    "src/alphalattice/foundation/feature_engine/storage/repositories.py::PanelStateRepository.feature_input_case_documents::attach-file": {
+      "count": 1,
+      "reason": "a SQL statement held in a name its scope binds more than once, which the guard cannot read; one binding per statement makes it readable"
+    },
+    "src/alphalattice/foundation/feature_engine/storage/repositories.py::PanelStateRepository.feature_input_delegation_documents::attach-file": {
+      "count": 1,
+      "reason": "a SQL statement held in a name its scope binds more than once, which the guard cannot read; one binding per statement makes it readable"
+    },
+    "src/alphalattice/foundation/market_data_ops/storage/duckdb.py::MarketDataRepository.raw_bar_sessions_by_listing::attach-file": {
+      "count": 2,
+      "reason": "a SQL statement held in a name its scope binds more than once, which the guard cannot read; one binding per statement makes it readable"
+    },
+    "src/alphalattice/kernel/door/decisions.py::Decisions.pending_plugin_activations::attach-file": {
+      "count": 1,
+      "reason": "a SQL statement held in a name its scope binds more than once, which the guard cannot read; one binding per statement makes it readable"
+    },
+    "src/alphalattice/protocols/actor_execution/projections.py::<module>::digest-tag": {
+      "count": 1,
+      "reason": "the shipped tiktoken rank file's pinned digest"
+    },
+    "src/alphalattice/protocols/actor_execution/projections.py::verified_rank_bytes::file-verification": {
+      "count": 1,
+      "reason": "the shipped tiktoken rank file checked against its pinned digest: a release boundary"
+    }
+  }
+}

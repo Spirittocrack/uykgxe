@@ -1,0 +1,882 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""Goals: what an agent is asked to achieve, the Host's record of it and its checked submission.
+
+No numerical or execution authority (LAWS OP13): an agent's own goal mode runs a goal; the Host
+keeps the declaration, records what the sessions bound to it did, and checks the submission
+against that record, sealing it or naming each missing item.
+"""
+
+from __future__ import annotations
+
+import re
+import struct
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import date, datetime, timedelta, tzinfo
+from functools import cache
+from importlib import import_module
+from typing import Any, Final, Literal, Self, cast
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
+
+from alphalattice.capabilities.causal_inputs.availability import information_available_at
+from alphalattice.capabilities.domain_contracts.identity import canonical_hash
+from alphalattice.capabilities.domain_contracts.sealing import (
+    scoped_model_digest,
+    seal_scoped_model,
+)
+from alphalattice.interface.local_application.cli_contract import join, shell
+from alphalattice.interface.local_application.message_catalog import catalog_words
+from alphalattice.interface.local_application.portfolio_research import (
+    PersonConfirmation,
+    decision_hash,
+)
+from alphalattice.interface.local_application.questions import (
+    ANALYST_READS_QUESTION,
+    ANALYST_SESSION_BYTES,
+    analyst_subagent_minutes,
+    person_question,
+    relayed_question,
+)
+from alphalattice.kernel.clock import utc_now
+from alphalattice.kernel.identity import BLAKE3_PATTERN, identity_blake3, tagged_blake3
+
+type ResearchStage = Literal[
+    "DATA_FEATURES", "FACTOR_FOUNDATION", "ALPHA", "RISK", "PORTFOLIO", "EVIDENCE_CRO"
+]
+type GoalKind = Literal["RESEARCH", "DATA", "OPERATIONS", "REVIEW", "FIRST_USE"]
+_ID = r"^[a-z][a-z0-9_-]{0,63}$"
+_HASH = BLAKE3_PATTERN
+
+FIRST_USE_HOURS: Final = 24
+"""How long a first-use goal's delegation lasts from its opening."""
+
+DAILY_NETWORK_ASK: Final = str(person_question("network.daily_updates")["words"])
+"""The one line a first use asks at its start, word for word: the person's yes, relayed by
+`DAILY_NETWORK_RELAY`, is theirs until they say stop, which is relayed to `network set --enabled
+false`; the delegation ends with its goal and never answers it."""
+
+FIRST_USE_ASK_NOW: Final = (
+    catalog_words()["first_use.ask_now_delegated"]["en"],
+    DAILY_NETWORK_ASK,
+)
+"""What a first use answers at its start: its delegated steps, said in one line, and the one
+question only the person answers; the client adds the relay's commands."""
+WATCH_IN_WORKBENCH: Final = catalog_words()["first_use.watch_in_workbench"]["en"]
+"""The first line a first use asks the lead to relay, with its Workbench link command."""
+
+_DAILY_REQUESTS: Final = (
+    (
+        ("network", "set", "--enabled", "true"),
+        {"operation": "NETWORK_ACCESS_SET", "network_enabled": True},
+    ),
+    (
+        ("evidence-consent", "set", "--per-issuer", "3"),
+        {"operation": "EVIDENCE_CONSENT_SET", "evidence_documents_per_issuer": 3},
+    ),
+    (
+        ("network", "set", "--enabled", "false"),
+        {"operation": "NETWORK_ACCESS_SET", "network_enabled": False},
+    ),
+)
+
+
+@cache
+def daily_network_decisions() -> frozenset[str]:
+    """The requests an answer to `DAILY_NETWORK_ASK` answers, each once; the Host takes no other.
+
+    Hashed on the first relay rather than at import: validating them loads request families a
+    Host start never reads.
+    """
+    return frozenset(decision_hash(r) for _words, r in _DAILY_REQUESTS)
+
+
+def one_answer_requests() -> dict[str, tuple[frozenset[str], ...]]:
+    """Per registered question, the offered answers the Host sends as several requests, each the
+    set of their decision hashes: the daily network's yes is `network set --enabled true` and
+    `evidence-consent set --per-issuer 3`, relayed with the same words. A question answered by
+    one of a set admits the same words for the others; any other answer is one request."""
+    return {
+        "network.daily_updates": (frozenset(decision_hash(r) for _w, r in _DAILY_REQUESTS[:2]),)
+    }
+
+
+DAILY_NETWORK_RELAY: Final = tuple(
+    (
+        *words,
+        "--person-said",
+        "<their words>",
+        "--asked",
+        DAILY_NETWORK_ASK,
+        "--question-code",
+        "network.daily_updates",
+    )
+    for words, _request in _DAILY_REQUESTS[:2]
+)
+"""The same requests as the commands that relay the person's answer, verbatim but its words.
+Each names its question's code, so the Host records the answer as that question's."""
+
+FIRST_USE_ANALYST_BUNDLES: Final = 512
+"""The bundle ceiling shown in the opening, equal to one Evidence run's unit limit."""
+_ANALYST_ASK: Final = catalog_words()["first_use.analyst_reads_ask"]
+FIRST_USE_ANALYST_MINUTES: Final = analyst_subagent_minutes(FIRST_USE_ANALYST_BUNDLES * 150_000)
+"""The opening estimates 150,000 bytes per bundle before the review prepares its actual files."""
+_FIRST_USE_ANALYST_LIMITS = {
+    "bundles": FIRST_USE_ANALYST_BUNDLES,
+    "minutes": FIRST_USE_ANALYST_MINUTES,
+}
+FIRST_USE_ANALYST_ASK: Final = _ANALYST_ASK["en"].format(**_FIRST_USE_ANALYST_LIMITS)
+"""Who reads this first-use review, with the bundle and time limits the relay records."""
+FIRST_USE_ANALYST_RELAY: Final = (
+    *("analyst-reads", "set", "--mode", "<SUBAGENTS or IN_SESSION>"),
+    *("--bundles", str(FIRST_USE_ANALYST_BUNDLES), "--person-said", "<their words>"),
+    *("--asked", FIRST_USE_ANALYST_ASK, "--question-code", ANALYST_READS_QUESTION),
+)
+"""The existing route that relays the person's choice and words on who reads."""
+
+
+def first_use_analyst_question() -> dict[str, Any]:
+    """Who reads the review's Analyst bundles, asked as a first use opens beside its network
+    question, for every bundle its review can hand out."""
+    return person_question(ANALYST_READS_QUESTION) | {
+        "analyst_reads_bundles": FIRST_USE_ANALYST_BUNDLES,
+        "analyst_reads_estimated_minutes": FIRST_USE_ANALYST_MINUTES,
+        "first_use_analyst_question": True,
+        "analyst_reads_standing": True,  # its words say the answer stands within its limits
+        "words": FIRST_USE_ANALYST_ASK,
+        "words_zh": _ANALYST_ASK["zh-CN"].format(**_FIRST_USE_ANALYST_LIMITS),
+    }
+
+
+NOT_A_PERSON: Final = re.compile(
+    r"\bno (?:person|human) is (?:here|present)\b|\b(?:person|human) is (?:not present|absent)\b"
+    r"|\bwithout (?:a|the) person\b|\banswered yes as authori[sz]ed\b|\boperator rule\b",
+    re.IGNORECASE,
+)
+"""Words that say no person gave them, as a run's operator rule wrote them: they relay nothing.
+Narrow on purpose: a person's own yes is never refused for its phrasing."""
+
+
+def relayed_decision(request: Mapping[str, object], confirmation: PersonConfirmation) -> str:
+    """The decision a relayed yes answers: the one it was bound to.
+
+    For the daily question it is only one of its offered requests (`daily_network_decisions`).
+
+    Raises:
+        ValueError: `person_confirmation.not_the_persons_words`, `.decision_mismatch`,
+            `.beyond_its_question`, or the question's own refusal (`relayed_question`): a
+            registered question's relay carries its registered words, never a paraphrase.
+    """
+    if NOT_A_PERSON.search(confirmation.words):
+        raise ValueError("person_confirmation.not_the_persons_words")
+    relayed_question(str(request["operation"]), confirmation.question_code, confirmation.question)
+    decision = decision_hash(request)
+    if confirmation.decision_hash != decision:
+        raise ValueError("person_confirmation.decision_mismatch")
+    if (
+        confirmation.question == DAILY_NETWORK_ASK
+        or confirmation.question_code == "network.daily_updates"
+    ) and decision not in daily_network_decisions():
+        raise ValueError("person_confirmation.beyond_its_question")
+    return decision
+
+
+def opened_goal(
+    answer: dict[str, Any],
+    declaration: Mapping[str, Any] | None,
+    *,
+    daily_answered: bool = False,
+    analysts_answered: bool = False,
+    committee_answered: bool = True,
+) -> dict[str, Any]:
+    """Project the first-use questions the person has not answered: the daily network, and who
+    reads its review's Analyst bundles, and whether to convene the committee on a Daily."""
+    if answer.get("goal_id") and (declaration or {}).get("kind") == "FIRST_USE":
+        asked = [] if daily_answered else [person_question("network.daily_updates")]
+        asked += [] if analysts_answered else [first_use_analyst_question()]
+        asked += [] if committee_answered else [person_question("committee.daily")]
+        if asked:
+            answer["person_questions"] = asked
+    return answer
+
+
+def delegated_network(answer: dict[str, Any], goal: str | None) -> dict[str, Any] | None:
+    """The network request a first-use plan delegates to this Goal, which its own flow sends:
+    only the opening the plan offers under this Goal's delegation, never another."""
+    access = (answer.get("source_access") or {}).get("network_access") or {}
+    network = (access.get("next_requests") or {}).get("set")
+    if (
+        access.get("next_action") == "SET_NETWORK_UNDER_FIRST_USE_DELEGATION"
+        and access.get("delegation") == f"first-use-goal:{goal}"
+        and network == {"operation": "NETWORK_ACCESS_SET", "network_enabled": True}
+    ):
+        return dict(network)
+    return None
+
+
+FIRST_USE_LAUNCH: Final = (
+    "On Claude Code, run the command in the foreground with --max-wait 540 and the Bash call's "
+    "timeout at 600000, and act on its printed answer; an answer at its cap offers the same "
+    "command again. On Codex, start it with exec_command's yield_time_ms at 30000 and read its "
+    "session with one write_stdin (chars empty, yield_time_ms 300000) at a time; in code mode, "
+    "wait on a running cell once with yield_time_ms 600000. For first-use prepare without an "
+    "active Codex goal, use --notify codex-queue so the Host wakes you; where it cannot, the "
+    "command goes on in the turn."
+)
+
+
+def _first_use_prompt(
+    question: dict[str, Any], prefix: Sequence[str], vendor: str
+) -> dict[str, Any]:
+    """One registered question, with tool options and the commands for each answer; each command
+    names the id the Host issued the question under, when it offered one."""
+    named = ("--question-id", str(question["question_id"])) if question.get("question_id") else ()
+    choices: tuple[tuple[tuple[str, ...], ...], ...]
+    details: tuple[tuple[str, str], ...]
+    code = question["code"]
+    if code == "network.daily_updates":
+        header = "Network"
+        labels = (("Allow daily access", "允许每日访问"), ("Keep daily access off", "关闭每日访问"))
+        choices = DAILY_NETWORK_RELAY, ((*_DAILY_REQUESTS[2][0], *DAILY_NETWORK_RELAY[0][4:]),)
+        details = (
+            ("Use the default SEC budget", "使用默认 SEC 额度"),
+            ("Keep the workspace network off", "保持工作区网络关闭"),
+        )
+    elif code == ANALYST_READS_QUESTION:
+        header = "Analysts"
+        bound = f"{ANALYST_SESSION_BYTES:,}"
+        labels = (
+            ("Subagents", "子代理"),
+            (f"In this session (up to {bound} bytes)", f"本会话 (最多 {bound} 字节)"),
+        )
+        modes = ("SUBAGENTS", "IN_SESSION")
+        choices = tuple(
+            (
+                tuple(
+                    mode if word == "<SUBAGENTS or IN_SESSION>" else word
+                    for word in FIRST_USE_ANALYST_RELAY
+                ),
+            )
+            for mode in modes
+        )
+        details = tuple(
+            (question["choices"][mode]["en"], question["choices"][mode]["zh-CN"]) for mode in modes
+        )
+    else:  # the first use's daily committee choice
+        if "--goal" in prefix:
+            goal = prefix.index("--goal")
+            prefix = (*prefix[:goal], *prefix[goal + 2 :])
+        named = named or ("--question-id", "<offered-id>")
+        header = "Committee"
+        labels = (("Enable for Daily", "为每日更新启用"), ("Keep it off", "保持关闭"))
+        details = (("Convene the committee", "召集委员会"), ("Use the PM's view", "使用 PM 的观点"))
+        choices = tuple(
+            (
+                (
+                    "committee",
+                    "daily",
+                    "--enabled",
+                    enabled,
+                    "--person-said",
+                    "<their words>",
+                    "--question-code",
+                    code,
+                ),
+            )
+            for enabled in ("true", "false")
+        )
+
+    def prompt(i: int, words: str) -> dict[str, Any]:
+        options = [
+            {"label": label[i], "description": detail[i]}
+            for label, detail in zip(labels, details, strict=True)
+        ]
+        if vendor == "claude-code":
+            return dict(header=header, question=words, multiSelect=False, options=options)
+        return {"title": words, "options": [option["label"] for option in options]}
+
+    return {
+        "kind": code,
+        "prompt": prompt(0, question["words"]),
+        "prompt_zh": prompt(1, question["words_zh"]),
+        "relay": [[[*prefix, *command, *named] for command in option] for option in choices],
+    }
+
+
+def first_use_asks(
+    prefix: Sequence[str],
+    road: Iterable[tuple[str, Sequence[str], str]],
+    questions: Iterable[dict[str, Any]] = (),
+    *,
+    roles: Mapping[str, tuple[str, ...]] | None = None,
+    vendor: str = "codex",
+) -> dict[str, Any]:
+    """Format the first-use road and the Host's questions, with any native role checks."""
+    selected_shell = shell()
+    watch = WATCH_IN_WORKBENCH.format(command=join([*prefix, "workbench", "link"], selected_shell))
+    questions = list(questions)
+    return {
+        "road": [
+            {
+                "step": step,
+                "command": join([*prefix, *words], selected_shell),
+                "does": f"{does} {FIRST_USE_LAUNCH}" if step == "prepare" else does,
+                **(
+                    {
+                        "role_checkpoint": {
+                            "required_roles": list(roles[step]),
+                            "on_unavailable": "STOP_BEFORE_ROLE",
+                            "detail": (
+                                "Before dispatching a required role, check that spawn_agent "
+                                'offers it and start it with fork_turns="none". If it is missing '
+                                "or cannot start, stop here without filing its answer."
+                            ),
+                        }
+                    }
+                    if roles and step in roles
+                    else {}
+                ),
+            }
+            for step, words, does in road
+        ],
+        "before_first_use": [
+            watch,
+            FIRST_USE_ASK_NOW[0]
+            if questions
+            else "When Evidence is not set up, reviewing positions may acquire recent SEC filings "
+            "within the default budget and download the retrieval model needed by its setup.",
+        ],
+        "ask_now": [_first_use_prompt(question, prefix, vendor) for question in questions],
+        "person_questions": questions,
+    }
+
+
+class GoalContract(BaseModel):  # type: ignore[misc]
+    """Frozen, closed-field base for a goal's records."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def _distinct(values: tuple[Any, ...], field: str) -> None:
+    names = [getattr(v, field) for v in values]
+    if len(set(names)) != len(names):
+        raise ValueError("goal.duplicate_identifier")
+
+
+class GoalBudget(GoalContract):
+    """Declared bounds, shown beside what was used; never a permission grant."""
+
+    maximum_tasks: int = Field(ge=0, le=100)
+    maximum_numerical_calls: int = Field(ge=0, le=1_000_000)
+    maximum_model_calls: int = Field(ge=0, le=100)
+
+
+class GoalCriterion(GoalContract):
+    """One completion criterion: a sentence the submission answers with evidence."""
+
+    criterion_id: str = Field(pattern=_ID)
+    text: str = Field(min_length=1, max_length=600)
+
+
+class GoalDeliverable(GoalContract):
+    """A slot the submission fills with references."""
+
+    deliverable_id: str = Field(pattern=_ID)
+    kind: Literal["RESULT", "REPORT", "FINDINGS", "DECISION"]
+    description: str = Field(min_length=1, max_length=600)
+    required: bool = True
+
+
+class GoalResearchDesign(GoalContract):
+    """A research goal's design: its purpose, its comparison and the stages it must evidence."""
+
+    purpose: Literal["NEW_RESEARCH", "EXISTING_RESULTS", "CONTINUATION"]
+    comparison_design: str = Field(min_length=1, max_length=4000)
+    required_stages: tuple[ResearchStage, ...] = Field(min_length=1, max_length=6)
+
+
+class GoalDeclaration(GoalContract):
+    """What is to be achieved and what completes it, fixed per revision."""
+
+    title: str = Field(min_length=1, max_length=180)
+    objective: str = Field(min_length=1, max_length=2400)
+    kind: GoalKind
+    scope: str = Field(default="", max_length=4000)
+    constraints: tuple[str, ...] = Field(default=(), max_length=30)
+    criteria: tuple[GoalCriterion, ...] = Field(min_length=1, max_length=20)
+    deliverables: tuple[GoalDeliverable, ...] = Field(default=(), max_length=20)
+    budget: GoalBudget | None = None
+    research: GoalResearchDesign | None = None
+    parent_goal_id: UUID | None = None
+    target_date: date | None = Field(
+        default=None,
+        description="The person's common XNYS/XNAS entry session, decided at the close before. "
+        "Preparation refuses non-session dates; historical goals retain their date mapping.",
+    )
+
+    @model_serializer(mode="wrap")  # type: ignore[untyped-decorator]
+    def _serialize_named_date(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Keep an absent date absent, so every goal sealed before the field keeps its hash."""
+        serialized: dict[str, Any] = handler(self)
+        if self.target_date is None:
+            serialized.pop("target_date", None)
+        return serialized
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def _consistent(self) -> Self:
+        _distinct(self.criteria, "criterion_id")
+        _distinct(self.deliverables, "deliverable_id")
+        if self.research is not None and self.kind != "RESEARCH":
+            raise ValueError("goal.research_design_needs_research_kind")
+        return self
+
+    def intent(self) -> dict[str, Any]:
+        """The declared intent without its display title."""
+        return cast(dict[str, Any], self.model_dump(mode="json", exclude={"title"}))
+
+
+DECLARATION_ENCODING: Final = 1
+"""The version of `declaration_hash`'s byte form; a change to that form takes the next number."""
+
+
+def declaration_hash(declaration: GoalDeclaration, opener: object) -> str:
+    """Whether this opener already opened this declaration: the goal store's declaration index
+    reads it for REUSED_EXACT. Its inputs are the declaration's typed fields, as the model
+    serializes them (an absent date stays absent), and the opener's id: its agent session's
+    fields, else the caller. Its form is `_typed`'s tagged binary encoding, version
+    DECLARATION_ENCODING, never JSON text; the digest is BLAKE3's."""
+    head = b"alphalattice.goal-declaration" + bytes(1) + DECLARATION_ENCODING.to_bytes(2, "big")
+    body = _typed(declaration.model_dump(mode="python")) + _typed(opener)
+    return tagged_blake3(identity_blake3(head + body))
+
+
+def _typed(value: object) -> bytes:
+    """One value as a type tag and its body, fixed-width or length-prefixed; a mapping's keys in
+    order. Equal declarations make equal bytes: -0.0 is 0.0, as the model compares them."""
+    if value is None:
+        return b"N"
+    if isinstance(value, bool):
+        return b"T" if value else b"F"
+    if isinstance(value, int):
+        return b"I" + _sized(value.to_bytes((value.bit_length() + 8) // 8, "big", signed=True))
+    if isinstance(value, float):
+        return b"D" + struct.pack(">d", value + 0.0)
+    if isinstance(value, str):
+        return b"S" + _sized(value.encode())
+    if isinstance(value, datetime):
+        raise TypeError("goal.declaration_untyped: datetime")  # a declaration names dates only
+    if isinstance(value, date):
+        return b"A" + value.toordinal().to_bytes(4, "big")
+    if isinstance(value, UUID):
+        return b"U" + value.bytes
+    if isinstance(value, Mapping):
+        items = sorted(value.items())
+        return b"O" + _count(items) + b"".join(_typed(k) + _typed(v) for k, v in items)
+    if isinstance(value, list | tuple):
+        return b"L" + _count(value) + b"".join(_typed(item) for item in value)
+    raise TypeError(f"goal.declaration_untyped: {type(value).__name__}")
+
+
+def _sized(body: bytes) -> bytes:
+    return _count(body) + body
+
+
+def _count(items: Sequence[object] | bytes) -> bytes:
+    return len(items).to_bytes(4, "big")
+
+
+def update_offers(update: object, named: date | None, task: object) -> dict[str, object]:
+    """An activation's update offers: its status once admitted, else the update to plan.
+
+    Under a first use the update keeps the goal's named date, which never changes, and a date no
+    session reads offers none, since the latest session's update is not the goal's.
+    """
+    if task:
+        return {"update_status": {"operation": "STATUS", "task_id": str(task)}}
+    if named is None or not isinstance(update, dict):
+        return {} if update is None else {"update": update}
+    try:
+        formation = str(target_sessions(named)["formation_session"])
+    except ValueError:
+        return {}
+    return {"update": {**update, "observed_through": formation}}
+
+
+NEW_RESEARCH_SCOPE: Final = (
+    "Separate new research at the person's yes, beside the project's completed first use."
+)
+"""A first use's scope where the person asked for separate research: the one way past the
+daily road a completed first use otherwise offers (`first-use prepare --new-research`)."""
+
+
+def target_sessions(
+    named: date,
+    now: datetime | None = None,
+    here: tzinfo | None = None,
+    *,
+    for_preparation: bool = False,
+    held: bool = True,
+) -> dict[str, object]:
+    """The sessions a named date's positions stand on, and when their information is available.
+
+    Asked during the US session for the next session's positions -- the usual case -- the data
+    is not ready yet: the reading gives its time in New York exchange time, and in the reader's
+    own time where that zone differs, and says the work goes on and finishes itself.
+
+    Args:
+        named: The date the person named.
+        now: The clock the reading is told against; the current time when omitted.
+        here: The reader's zone; the machine's when omitted.
+        for_preparation: Check entry admission, using the Host's clock only when supplied.
+        held: Whether the Host holds the update until then (a first use) or nothing runs until
+            the plan is sent again (a daily plan).
+
+    Returns:
+        The named date, whether it is a session, the entry session (the first common XNYS/XNAS
+        session on or after it) and the formation session before it, whose close is the
+        information cutoff; when that session's data is available, whether it is now, and when
+        it is not yet, the one line that says so with its time.
+
+    Raises:
+        ValueError: `first_use.date_outside_calendar` for a date the calendars do not plan.
+    """
+    # The calendars load only for a dated first use, never with every client command.
+
+    from alphalattice.foundation.causal_outcomes.execution.readers import (
+        planned_local_qa_schedule,
+    )
+
+    try:
+        schedule = planned_local_qa_schedule(named - timedelta(days=14), named)
+    except (ValueError, KeyError, LookupError, OverflowError) as error:
+        raise ValueError("first_use.date_outside_calendar") from error
+    point = next((p for p in schedule if p.entry_session >= named), None)
+    if point is None:
+        raise ValueError("first_use.date_outside_calendar")
+    ready = information_available_at(point.formation_close_at)
+    available = ready <= (now or utc_now())
+    exchange, mine = ready.astimezone(ZoneInfo("America/New_York")), ready.astimezone(here)
+    yours = (
+        ""
+        if mine.utcoffset() == exchange.utcoffset()
+        else f" ({mine:%H:%M}{'' if mine.date() == exchange.date() else f' on {mine.date()}'} "
+        "your time)"
+    )
+    reading: dict[str, object] = {
+        "named_date": named.isoformat(),
+        "named_is_session": point.entry_session == named,
+        "entry_session": point.entry_session.isoformat(),
+        "formation_session": point.formation_session.isoformat(),
+        "information_cutoff_at": point.formation_close_at.isoformat(),
+        "information_available_at": ready.isoformat(),
+        "information_available": available,
+        **(
+            {}
+            if available
+            else {
+                "reading": f"The {point.entry_session} positions are decided at the "
+                f"{point.formation_session} close; its data is ready after about "
+                f"{exchange:%H:%M} ET{yours}. "
+                + (
+                    "Preparing now: the Host finishes the update itself then, and your goal wait "
+                    "wakes when it ends. If the Host is not running then, serving it again runs "
+                    "the update at its start."
+                    if held
+                    else "Nothing runs before then: send the offered plan again after that time."
+                )
+            }
+        ),
+    }
+    if for_preparation:
+        code, nearest = None, None
+        clock_date = None if now is None else now.astimezone(ZoneInfo("America/New_York")).date()
+        if clock_date is not None and point.formation_session > clock_date:
+            code = "first_use.date_after_clock"
+            nearest = target_sessions(clock_date + timedelta(days=1), now)["entry_session"]
+        elif (earliest := _earliest_entry(point.formation_session)) is not None:
+            code, nearest = "first_use.date_before_history", earliest
+        elif point.entry_session != named:
+            code, nearest = "first_use.date_not_session", point.entry_session.isoformat()
+        if code is not None:
+            reading.update(
+                status="REFUSED",
+                failure_code=code,
+                target_date=named.isoformat(),
+                nearest_date=nearest,
+            )
+    return reading
+
+
+def _earliest_entry(formation: date) -> str | None:
+    """The first entry whose formation's ten-year history the calendars plan, when this
+    formation's history would start before their first session; else nothing."""
+
+    from alphalattice.capabilities.data.calendar import SUPPORTED_CALENDARS
+    from alphalattice.foundation.market_data_ops.runtime.universe_onboarding import (  # lazy: date.
+        history_floor,
+    )
+
+    get_calendar = import_module("exchange_calendars").get_calendar  # lazy: calendar.
+    floor = max(get_calendar(c).first_session.date() for c in SUPPORTED_CALENDARS)
+    if history_floor(formation) >= floor:
+        return None
+    named = date(floor.year + 10, floor.month, min(floor.day, 28))
+    reading = target_sessions(named)
+    while history_floor(date.fromisoformat(str(reading["formation_session"]))) < floor:
+        named += timedelta(days=1)
+        reading = target_sessions(named)
+    return str(reading["entry_session"])
+
+
+class GoalReferenceRequest(GoalContract):
+    """A proposed link from a goal to an exact product read."""
+
+    reference_id: str = Field(pattern=_ID)
+    label: str = Field(min_length=1, max_length=180)
+    stage: ResearchStage
+    request: dict[str, Any]
+
+
+class GoalReference(GoalReferenceRequest):
+    """A reference sealed with its identity and timing relationship."""
+
+    identity: dict[str, Any]
+    reference_hash: str = Field(pattern=_HASH)
+    intent_relation: Literal[
+        "QUESTION_RECORDED_BEFORE_TASK_ADMISSION", "POST_HOC", "NO_EXECUTION_TIME_PROOF"
+    ]
+
+
+class GoalFile(GoalContract):
+    """A text file the agent hands in, kept by its content hash."""
+
+    reference_id: str = Field(pattern=_ID)
+    name: str = Field(min_length=1, max_length=180)
+    media_type: Literal["text/markdown", "text/plain", "application/json"]
+    text: str = Field(min_length=1, max_length=200_000)
+
+
+class GoalCriterionAnswer(GoalContract):
+    """The agent's answer to one criterion, with the references that support it."""
+
+    criterion_id: str = Field(pattern=_ID)
+    answer: Literal["MET", "NOT_MET", "NOT_ASSESSED"]
+    evidence: tuple[str, ...] = Field(default=(), max_length=32)
+    note: str = Field(default="", max_length=2400)
+
+
+class GoalDeliverableAnswer(GoalContract):
+    """What fills one deliverable slot."""
+
+    deliverable_id: str = Field(pattern=_ID)
+    references: tuple[str, ...] = Field(min_length=1, max_length=32)
+
+
+class GoalFinding(GoalContract):
+    """One finding, with its evidence."""
+
+    finding_id: str = Field(pattern=_ID)
+    text: str = Field(min_length=1, max_length=2400)
+    evidence: tuple[str, ...] = Field(default=(), max_length=32)
+
+
+class GoalProblem(GoalContract):
+    """What stayed unresolved, naming the Tasks that failed on the way."""
+
+    problem_id: str = Field(pattern=_ID)
+    text: str = Field(min_length=1, max_length=2400)
+    task_ids: tuple[UUID, ...] = Field(default=(), max_length=64)
+
+
+class GoalSubmission(GoalContract):
+    """The agent's completion: its judgment only (OP11); the Host adds the facts."""
+
+    outcome: Literal["ACHIEVED", "PARTLY_ACHIEVED", "NOT_ACHIEVED"]
+    summary: str = Field(min_length=1, max_length=4000)
+    criteria: tuple[GoalCriterionAnswer, ...] = Field(min_length=1, max_length=20)
+    deliverables: tuple[GoalDeliverableAnswer, ...] = Field(default=(), max_length=20)
+    references: tuple[GoalReferenceRequest, ...] = Field(default=(), max_length=32)
+    files: tuple[GoalFile, ...] = Field(default=(), max_length=10)
+    findings: tuple[GoalFinding, ...] = Field(default=(), max_length=32)
+    problems: tuple[GoalProblem, ...] = Field(default=(), max_length=32)
+    follow_ups: tuple[str, ...] = Field(default=(), max_length=16)
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def _distinct_ids(self) -> Self:
+        for values, field in (
+            (self.criteria, "criterion_id"),
+            (self.deliverables, "deliverable_id"),
+            (self.references, "reference_id"),
+            (self.files, "reference_id"),
+            (self.findings, "finding_id"),
+            (self.problems, "problem_id"),
+        ):
+            _distinct(values, field)
+        return self
+
+
+class GoalStatement(GoalContract):
+    """An attributed decision or conclusion with explicit evidence standing."""
+
+    statement_id: str = Field(pattern=_ID)
+    kind: Literal["DECISION", "CONCLUSION", "HYPOTHESIS", "PM_RESPONSE"]
+    attribution: str = Field(min_length=1, max_length=160)
+    text: str = Field(min_length=1, max_length=12000)
+    evidence: tuple[str, ...] = Field(default=(), max_length=64)
+    disposition: Literal["SUPPORTS", "DOES_NOT_SUPPORT", "INSUFFICIENT", "OPEN", "REJECTED"]
+    responds_to: str | None = Field(default=None, max_length=64)
+
+    def model_post_init(self, __context: Any) -> None:
+        """A stated hypothesis begins open; its standing is recorded separately."""
+        if self.kind == "HYPOTHESIS" and self.disposition != "OPEN":
+            raise ValueError("goal.hypothesis_must_be_open")
+
+
+class GoalSession(GoalContract):
+    """An agent session, as its vendor names it: provenance, never identity (ID6)."""
+
+    vendor: Literal["claude-code", "codex"]
+    session_id: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+class GoalAcceptedAnswerContext(GoalContract):
+    """The original Goal frozen at genuine first acceptance.
+
+    The assignment fields read older contexts, when a lead's assignment
+    message could close at acceptance; nothing writes them now.
+    """
+
+    goal_id: UUID | None
+    assignment_packet_hash: str | None = Field(default=None, pattern=_HASH)
+    assignment_diagnostic: (
+        Literal["native_bridge.assignment_not_observed", "native_bridge.assignment_ambiguous"]
+        | None
+    ) = None
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def exact_or_missing(self) -> Self:
+        """An exact captured packet and a missing-link diagnostic cannot both be asserted."""
+        if self.assignment_packet_hash is not None and self.assignment_diagnostic is not None:
+            raise ValueError("goal.assignment_closure_invalid")
+        return self
+
+
+class GoalAcceptedAnswerReceipt(GoalAcceptedAnswerContext):
+    """An owner-resolved accepted answer link, never a public event's assertion.
+
+    The scientific owner has already filed the answer and its Task. The original Goal is
+    retained separately before optional observation; an absent old receipt stays unknown.
+    It files the accepted answer under that Goal without claiming native authorship (OP13, ID7).
+    """
+
+    session: GoalSession
+    task_id: UUID
+    bundle_reference: str = Field(pattern=_HASH)
+    answer_reference: str = Field(pattern=_HASH)
+    bundle_role: Literal["ALPHA", "ANALYST", "CRO", "DATA", "FACTOR", "PORTFOLIO", "RISK"]
+    verdict: Literal["ACCEPTED", "DONE"]
+
+
+class GoalTaskFact(GoalContract):
+    """One Task a bound session started, as Task Control holds it."""
+
+    task_id: UUID
+    kind: str = Field(min_length=1, max_length=200)
+    state: str = Field(min_length=1, max_length=64)
+    updated_at: datetime | None = Field(
+        default=None, description="Task Control's canonical last-update time, when available."
+    )
+    continued_by: UUID | None = Field(
+        default=None, description="The Task that continued this stop and succeeded, if one did."
+    )
+
+    @model_serializer(mode="wrap")  # type: ignore[untyped-decorator]
+    def _serialize_available_update(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Keep an absent clock or continuation absent, preserving the sealed Goal shape."""
+        serialized: dict[str, Any] = handler(self)
+        for field in ("updated_at", "continued_by"):
+            if getattr(self, field) is None:
+                serialized.pop(field, None)
+        return serialized
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def update_time_is_aware(self) -> Self:
+        """A present Task Control update clock identifies an unambiguous instant."""
+        if self.updated_at is not None and (
+            self.updated_at.tzinfo is None or self.updated_at.utcoffset() is None
+        ):
+            raise ValueError("goal.task_updated_at_must_be_aware")
+        return self
+
+
+class GoalCompletion(GoalContract):
+    """The Host's own facts when it sealed the goal: what the agent never writes."""
+
+    checked_at: datetime
+    sessions: tuple[GoalSession, ...] = Field(default=(), max_length=64)
+    tasks: tuple[GoalTaskFact, ...] = Field(default=(), max_length=1000)
+    request_count: int = Field(ge=0)
+
+
+class Goal(GoalContract):
+    """One immutable revision of a goal: its declaration, its attributed record and its end."""
+
+    kind: Literal["Goal"] = "Goal"
+    goal_id: UUID
+    workspace_id: str
+    parent_hash: str | None = Field(default=None, pattern=_HASH)
+    revision: int = Field(ge=1)
+    recorded_at: datetime
+    intent_registered_at: datetime
+    submitted_by: str
+    change_reason: str = Field(min_length=1, max_length=2400)
+    declaration: GoalDeclaration
+    state: Literal["OPEN", "COMPLETE", "ABANDONED"] = "OPEN"
+    references: tuple[GoalReference, ...] = Field(default=(), max_length=64)
+    statements: tuple[GoalStatement, ...] = Field(default=(), max_length=64)
+    submission: GoalSubmission | None = None
+    completion: GoalCompletion | None = None
+    goal_hash: str = Field(pattern=_HASH)
+
+    def outcome(self) -> str:
+        """Read this revision's sealed outcome or its earlier conclusion standing."""
+        if self.submission is not None:
+            return self.submission.outcome
+        return (
+            "ATTRIBUTED_CONCLUSION_RECORDED"
+            if any(s.kind == "CONCLUSION" for s in self.statements)
+            else "QUESTION_OPEN"
+        )
+
+    @classmethod
+    def seal(cls, **values: Any) -> Self:
+        """Seal a revision with the canonical hash of its payload."""
+        return seal_scoped_model(cls, values, field="goal_hash", digest=canonical_hash)
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def identity(self) -> Self:
+        """Verify the revision's hash, clocks, identifiers and end."""
+        if any(
+            v.tzinfo is None or v.utcoffset() is None
+            for v in (self.recorded_at, self.intent_registered_at)
+        ):
+            raise ValueError("goal.clock_invalid")
+        if self.goal_hash != scoped_model_digest(self, "goal_hash", digest=canonical_hash):
+            raise ValueError("goal.identity_mismatch")
+        for values, field in (
+            (self.references, "reference_id"),
+            (self.statements, "statement_id"),
+        ):
+            _distinct(values, field)
+        sealed = self.submission is not None and self.completion is not None
+        if (self.state == "COMPLETE") != sealed:
+            raise ValueError("goal.completion_inconsistent")
+        return self

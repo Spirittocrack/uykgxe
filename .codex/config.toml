@@ -1,0 +1,51 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+# Codex builds its first tool list after one second unless it is told to wait for our server, and a
+# message sent before then finds no serve_workspace. A first start builds the server's environment:
+# 27 s on a quiet machine, 55 s with every processor busy (12-21). The wait ends at the server's
+# start or failure, and here for one that does neither: the session then answers without it.
+mcp_optional_startup_grace_ms = 180000
+
+# Bundle specialists use ExecCommand for exact listed reads, the keyed submit, and
+# the exact caller binding recovery the refusal offers. ApplyPatch is limited to
+# the nominated answer file. Other CLI calls, shell writes and paths are outside the assignment.
+[agents.alphalattice_cro]
+description = "Challenge one AlphaLattice book against the Analyst's findings in a bundle the lead prepared; write the real major negatives to its answer file and submit it with the bundle's key, never a route or weights."
+config_file = "agents/alphalattice_cro.toml"
+
+[agents.alphalattice_committee_cro]
+description = "Serve the CRO seat on an AlphaLattice committee using its dated bundle and keyed floor commands."
+config_file = "agents/alphalattice_committee_cro.toml"
+
+[agents.alphalattice_data]
+description = "Advise on one product-exported Data/Feature issue or update state, preserving its evidence and permission limits."
+config_file = "agents/alphalattice_data.toml"
+
+[agents.alphalattice_factor]
+description = "Analyze a supplied Factor report and its exact product-generated curation choices."
+config_file = "agents/alphalattice_factor.toml"
+
+[agents.alphalattice_alpha]
+description = "Analyze installed Alpha experiment candidates, fold support and predictive evidence."
+config_file = "agents/alphalattice_alpha.toml"
+
+[agents.alphalattice_risk]
+description = "Analyze an exact Risk model/diagnostic projection, distinct from downstream CRO judgment."
+config_file = "agents/alphalattice_risk.toml"
+
+[agents.alphalattice_portfolio]
+description = "Analyze exact Portfolio research results and legal construction alternatives."
+config_file = "agents/alphalattice_portfolio.toml"
+
+[agents.alphalattice_evidence_analyst]
+description = "Read the AlphaLattice evidence bundles of the pack the lead gives you, one after another and each whole, and write each one's cited issuer findings to its answer file and submit it with the bundle's key; never a Portfolio judgment."
+config_file = "agents/alphalattice_evidence_analyst.toml"
+
+# The experience maintainer writes only the person's user layer, .alphalattice/user/.
+[agents.alphalattice_maintainer]
+description = "Keep the person's AlphaLattice user layer: record verified lessons and corrections, clean them within bounds and fold them into the local guide and card additions; never research, shipped files or authority."
+config_file = "agents/alphalattice_maintainer.toml"
+
+[mcp_servers.alphalattice]
+command = "alphalattice-mcp"
+enabled_tools = ["wait_task", "serve_workspace"]
+tool_timeout_sec = 540

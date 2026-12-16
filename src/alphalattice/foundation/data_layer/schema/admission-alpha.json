@@ -1,0 +1,26 @@
+{
+ "results": [
+  {
+   "order": 13,
+   "table": "alpha_current_score",
+   "key": ["artifact_id", "formation_session", "listing_id"]
+  },
+  {
+   "order": 14,
+   "table": "alpha_sector_ema",
+   "key": ["artifact_id", "formation_session", "sector_id"]
+  }
+ ],
+ "derived": [
+  {
+   "order": 2,
+   "table": "training_sample",
+   "key": [
+    "recipe_key",
+    "input_digest",
+    "row_no"
+   ],
+   "part": "CAST(year(CAST(session_date AS DATE)) AS VARCHAR)"
+  }
+ ]
+}

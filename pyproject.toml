@@ -1,0 +1,395 @@
+# This workspace owns its own dependency declaration and lock. `uv.lock` beside
+# this file is the only resolution authority; no parent project, lock, or
+# interpreter is consulted. uv installs the src-layout project editable;
+# source edits are live without rebuilding a distribution.
+#
+# Bootstrap once per worktree (dev group is default; `--offline` uses the local
+# uv cache only and an absent cache is a stop, never a fetch):
+#
+#     uv sync --locked --all-extras
+#
+# Extras name the capability each dependency group serves. The full retained
+# product needs all of them; a narrower environment is a deliberate choice.
+[project]
+name = "alphalattice"
+version = "0.2.15.2"
+description = "A local quantitative research workstation for Claude Code and Codex."
+authors = [{ name = "Xinglin Li", email = "xinglin789@outlook.com" }]
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.14,<3.15"
+keywords = ["quantitative research", "quantitative finance", "portfolio research", "risk modeling", "Claude Code", "Codex"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Office/Business :: Financial :: Investment",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    # The 0.2.8 data layer: content identity, the event log's spans and the index's vectors.
+    "blake3>=1.0.11,<2",
+    "opentelemetry-api>=1.45.2,<2",
+    "opentelemetry-sdk>=1.45.2,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.45.2,<2",
+    # Already locked with the OTLP exporter; the egress owner gives a loopback export a direct session.
+    "requests>=2.34,<3",
+    # The Host's OTLP receiver uses these already-locked protocol packages directly.
+    "opentelemetry-proto>=1.45.2,<2",
+    "protobuf>=7.35.1,<8",
+    "opentelemetry-instrumentation-system-metrics>=0.66b2,<1",
+    "opentelemetry-processor-baggage>=0.66b2,<1",  # stamps our baggage ids on spans and records
+    # Already locked; process telemetry is runtime, not only a test dependency.
+    "psutil>=7,<8",
+    "pydantic>=2.12,<3",
+    # Imported directly; Pydantic supplies the compatible core and metadata versions.
+    "pydantic-core",
+    "annotated-types>=0.6.0",
+    "python-dotenv>=1.1,<2",
+    "pyyaml>=6.0,<7",
+    # `protocols.actor_execution.projections` imports it at module load and is
+    # reached by deterministic Factor and Evidence contracts.
+    "tiktoken>=0.13,<1",
+    "xxhash>=4,<5",
+    # Already locked; the Host checks a plugin's staged output against its declared schema.
+    "jsonschema>=4.25,<5",
+    "anyio>=4.5,<5",
+    "mcp>=2.2.0",
+    # Already locked with jsonschema; an empty registry keeps a schema's references local.
+    "referencing>=0.37,<1",
+]
+
+[project.urls]
+Homepage = "https://xinglin-li.github.io/alphalattice/"
+Source = "https://github.com/xinglin-li/alphalattice"
+"Release notes" = "https://github.com/xinglin-li/alphalattice/blob/main/docs/public-source/release-notes.md"
+Issues = "https://github.com/xinglin-li/alphalattice/issues"
+
+[project.scripts]
+alphalattice = "alphalattice.control.product_host.composition.entry:main"
+alphalattice-mcp = "alphalattice.control.product_host.composition.mcp_entry:main"
+
+[project.entry-points."alphalattice.capabilities"]
+"factor.session_dollar_volume" = "alphalattice.control.product_host.plugins.session_dollar_volume:run"
+
+[project.entry-points."alphalattice.evidence_sources"]
+"evidence.recorded" = "alphalattice.evidence.alternative_evidence.sources.recorded_plugin:read"
+"evidence.sec_edgar" = "alphalattice.evidence.alternative_evidence.sources.sec_plugin:read"
+
+[project.entry-points."alphalattice.agent_hosts"]
+"claude-code" = "alphalattice.control.product_host.plugins.claude_code:project"
+codex = "alphalattice.control.product_host.plugins.codex:project"
+
+# Each adapter kind's built-ins, one group per kind and the family list's one home: which module
+# serves an id. Setuptools writes a group sorted by name, so a catalog states its own order, the
+# order inside its hash, by id.
+[project.entry-points."alphalattice.alpha_models"]
+regularized_linear = "alphalattice.capabilities.alpha_modeling.adapters.regularized_linear:RegularizedLinearAdapter"
+dynamic_panel_lightgbm = "alphalattice.capabilities.alpha_modeling.adapters.lightgbm_dynamic_panel:DynamicPanelLightGBMAdapter"
+rank_composite = "alphalattice.capabilities.alpha_modeling.adapters.rank_composite:RankCompositeAdapter"
+lightgbm_chronological_multi_seed = "alphalattice.capabilities.alpha_modeling.adapters.lightgbm_chronological:ChronologicalLightGBMAdapter"
+lightgbm_chronological_regularized = "alphalattice.capabilities.alpha_modeling.adapters.lightgbm_chronological:RegularizedChronologicalLightGBMAdapter"
+hist_gradient_boosting = "alphalattice.capabilities.alpha_modeling.adapters.hist_gradient_boosting:HistGradientBoostingAdapter"
+huber_linear = "alphalattice.capabilities.alpha_modeling.adapters.huber:HuberLinearAdapter"
+dynamic_panel_regularized_linear = "alphalattice.capabilities.alpha_modeling.adapters.regularized_linear_dynamic_panel:DynamicPanelRegularizedLinearAdapter"
+
+[project.entry-points."alphalattice.risk_estimators"]
+"risk-covariance-ewma-standardized-ledoit-wolf" = "alphalattice.investment.risk_research.estimators.covariance:CovarianceCapability"
+"risk-covariance-fast-slow-ledoit-wolf" = "alphalattice.investment.risk_research.estimators.fast_slow:FastSlowCovarianceCapability"
+"risk-covariance-diagonal-shrunk-ledoit-wolf" = "alphalattice.investment.risk_research.estimators.diagonal:DiagonalShrunkCovarianceCapability"
+
+[project.entry-points."alphalattice.sector_forecasts"]
+ZERO_SECTOR_FORECAST = "alphalattice.investment.sector_research.models.zero:ZeroSectorForecastAdapter"
+EWMA_SECTOR_MEAN = "alphalattice.investment.sector_research.models.ewma:EwmaSectorMeanAdapter"
+SECTOR_RELATIVE_STRENGTH_126 = "alphalattice.investment.sector_research.models.relative_strength:SectorRelativeStrengthAdapter"
+DISTRIBUTED_LAG_ELASTIC_NET = "alphalattice.investment.sector_research.models.distributed_lag_elastic_net:DistributedLagElasticNetAdapter"
+
+[build-system]
+requires = ["setuptools==84.2.1", "psutil==7.2.2", "blake3==1.0.11"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["alphalattice*"]
+
+[tool.setuptools.cmdclass]
+build_py = "scripts.release.wheel_build_command.BuildPy"
+egg_info = "scripts.release.wheel_build_command.EggInfo"
+
+[tool.setuptools.package-dir]
+"" = "src"
+scripts = "scripts"
+
+[tool.setuptools.package-data]
+alphalattice = ["**/*.json", "**/*.yaml", "**/*.yml", "**/*.toml", "**/*.md", "**/*.txt", "**/*.html", "**/*.css", "**/*.js", "**/*.woff2", "**/*.svg", "**/*.sql", "protocols/actor_execution/cl100k_base.tiktoken.gz"]
+
+[project.optional-dependencies]
+# Data Operations, Feature, Panel, and workspace storage.
+data = [
+    # Extension wheels are matched to this engine and loaded from installed packages offline.
+    # Held at 2.0.0 with its extensions: the DuckLake and SQLite scanner wheels exist only for 2.0.0,
+    # and duckdb 2.0.1 refuses their files ("built specifically for DuckDB version 'v2.0.0'").
+    # DuckLake 417a9117f5 here writes column stats per written column, 1.05 ms each per commit on a
+    # SQLite catalog (217.6 ms at 200 columns); 08089b16dc, which DuckDB 2.0.1 serves, takes 0.24 ms
+    # (62.4 ms). Move all three together once the extension wheels for 2.0.1 are published.
+    "duckdb==2.0.0",
+    "duckdb-extension-ducklake==2.0.0",
+    "duckdb-extension-sqlite-scanner==2.0.0",
+    "exchange-calendars>=4.13,<5",
+    "numpy>=2.5,<3",
+    "tantivy==0.27.0",  # The log-backed lexical view.
+    "pandas>=3.0,<4",
+    "pyarrow>=26,<27",
+    "pytz>=2026.2,<2027",  # DuckDB uses pytz when fetching TIMESTAMPTZ as Python values.
+    "tzdata>=2026.3,<2027",
+]
+# Explicitly admitted live market acquisition; network stays off by default.
+data-live = [
+    "httpx>=0.28,<1",
+    "yfinance>=1.5,<2",
+]
+# Explicitly admitted live evidence acquisition; network stays off by default.
+live-evidence = [
+    "httpx>=0.28,<1",
+    "lxml>=6.1.1",  # online_sources parses HTML directly, as well as via trafilatura
+    # Held at 2.1.0: 2.4.0 changes the canonical Markdown of 48 of the 108 Evidence test extractions:
+    # it escapes every table placeholder as \[...\], drops a repeated placeholder, and extracts a
+    # narrative from a page 2.1.0 refuses as having none.
+    "trafilatura==2.1.0",
+]
+# Alpha, Risk, Sector, Portfolio, and Validation numerics.
+quant = [
+    "clarabel>=0.11,<1",
+    "cvxpy-base>=1.9,<2",
+    "joblib>=1.5,<2",
+    "lightgbm>=4.7,<4.8",
+    "numpy>=2.5,<3",
+    "optuna>=5,<6",
+    "osqp>=1.1,<2",
+    "pandas>=3.0,<4",
+    "pyarrow>=26,<27",
+    "scikit-learn>=1.9,<2",
+    "scipy>=1.18,<2",
+    "statsmodels>=0.15,<0.16",
+    "threadpoolctl>=3.8,<4",
+]
+# Pinned local semantic retrieval; the FastEmbed reranker closure stays in
+# `config/requirements-retrieval.lock` and `scripts/create_retrieval_environment.py`.
+semantic = [
+    "numpy>=2.5,<3",
+    # Held at 1.27.0: 1.32.0 keeps the passage vectors bit-equal but moves the reranker's scores
+    # (47 of 60 development pairs, by up to 0.27) and with them the rerank order.
+    "onnxruntime==1.27.0",
+    "sentencepiece==0.2.3",
+    "tokenizers==0.23.3",
+]
+
+[dependency-groups]
+dev = [
+    "ast-grep-cli==0.51.3",
+    "deptry>=0.25,<1",
+    "griffelib==2.4.1",
+    "hypothesis>=6.140,<7",
+    "import-linter>=2.15,<3",
+    # The release gates' shared environment (devtools.evaluation) runs on Inspect AI's structure.
+    "inspect-ai==0.3.293",
+    "agent-client-protocol>=1.1,<2",
+    # Preserve the product environment while the docs tools use mdformat's <4 range.
+    "markdown-it-py==4.3.0",
+    "mypy>=2.4,<3",
+    "packaging",  # devtools.architecture reads installed package versions directly
+    "pandas-stubs>=3.0,<4",
+    "pip-licenses>=5,<6",
+    "portalocker[win32]>=4.4,<5",  # golden_workspaces takes a Win32Locker, which needs the win32 extra
+    "pre-commit>=4.3,<5",
+    "pre-commit-hooks>=5,<7",
+    "py-spy>=0.4,<1",
+    "pyinstrument>=5.1,<6",
+    "pytest>=8.4,<10",
+    "pytest-cov>=6,<8",
+    "pytest-socket>=0.7,<1",
+    "pytest-split>=0.10,<1",
+    "pytest-timeout>=2.4,<3",
+    "pytest-xdist==3.8.0",
+    "ruff>=0.14,<1",
+    "vulture>=2.16,<3",
+    "shellcheck-py==0.11.0.1",
+    "actionlint-py==1.7.12.25",
+]
+
+# Each package below registers a pytest plugin that loads itself into every pytest run in an
+# environment it is installed in, so each stays out of the default dev group and in a group of
+# its own; a run that uses one asks for it with --group.
+# Seeded random test order, for the nightly walk.
+order = [
+    "pytest-randomly>=5,<6",
+]
+# The kernel's performance holder: pytest-benchmark, which measures only in a serial run.
+performance = [
+    "pytest-benchmark==5.3.1",
+]
+# The public supply-chain job: known vulnerabilities in the lock, and the release's CycloneDX SBOM.
+supply-chain = [
+    "cyclonedx-bom==9.0.2",
+    "pip-audit==2.10.1",
+]
+docs = [
+    "mkdocs-llmstxt>=0.5.0",
+    "mkdocs-material>=9.7.7",
+    "mkdocstrings-python>=2.0.9",
+]
+mutation = [
+    "mutmut>=3,<4",
+]
+# The step evaluator (devtools.evaluation.step_fork) forks recorded Claude Code steps through
+# Claude Code's Agent SDK on the person's own sign-in. The SDK bundles its CLI (about 300 MB),
+# so it stays out of the default group; a run that forks asks for it with --group flywheel.
+flywheel = [
+    "claude-agent-sdk==0.2.199",
+]
+
+[tool.deptry.per_rule_ignores]
+# Retrieval has its own pinned, isolated environment; torch is an optional device probe.
+DEP001 = ["tokenizers", "fastembed", "torch"]
+# Wheels loaded by DuckDB, the calendar, timezone database, CVXPY's solver, and
+# the semantic runtimes are consumed dynamically. Keep dotenv and Optuna in the
+# existing install profile for compatibility (Optuna is also a documented research tool).
+DEP002 = ["python-dotenv", "duckdb-extension-ducklake", "duckdb-extension-sqlite-scanner", "exchange-calendars", "tzdata", "pytz", "clarabel", "optuna", "onnxruntime", "sentencepiece", "tokenizers"]
+# These imports are in src/devtools, which is not included in the product wheel;
+# they are correctly declared in the development dependency group.
+DEP004 = ["inspect_ai", "pytest", "xdist", "pytest_socket", "_pytest", "packaging", "griffe", "claude_agent_sdk"]
+
+[tool.uv]
+package = true
+default-groups = ["dev"]
+conflicts = [[{ group = "docs" }, { group = "dev" }]]
+# Keep each vulnerability floor aligned with the directly declared runtime dependencies.
+# The opentelemetry family moves together: its other members follow these through their own exact pins.
+override-dependencies = [
+    "hf-xet; python_version < '0'",  # the product's pack fetcher uses direct HTTPS
+    "mcp>=2.2.0",  # CVE-2026-59951, CVE-2026-116684, CVE-2026-116685, CVE-2026-116686
+    "opentelemetry-api>=1.45.2,<2",  # CVE-2026-114603, CVE-2026-126360
+    "opentelemetry-sdk>=1.45.2,<2",  # moves with opentelemetry-api, which it pins exactly
+    "opentelemetry-exporter-otlp-proto-http>=1.45.2,<2",  # moves with opentelemetry-sdk, which it pins
+    "opentelemetry-instrumentation-requests>=0.66b2,<1",  # the 1.45.2 train's instrumentation
+    "opentelemetry-instrumentation-threading>=0.66b2,<1",  # the 1.45.2 train's instrumentation
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "scripts", "tests", "benchmark", "probe", "case-study"]
+extend-exclude = ["/experiments", "tmp", "workspaces"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+# S113, ASYNC and DTZ005: blocking calls with no timeout and naive wall clocks (the wait rules
+# in scripts/check_counts.py hold the rest); none existed when they came in.
+# D100 to D107 and D419 (a public definition of the library with no docstring, or an empty one,
+# leaves its page in the published API reference blank) are not selected here: run on a whole file
+# they refuse a touched file's untouched debt. scripts/check_test_shape.py refuses them on the
+# definitions a change adds or edits, by the per-file-ignores below, and the code health report
+# counts the rest. The docstring form rules stay out: complying with them moves blank lines and
+# quotes and leaves the code no better.
+extend-select = ["T20", "TID251", "S113", "ASYNC", "DTZ005"]
+# E731: a lambda bound to a local name is the same callable as a def; complying turns one line into
+# two and leaves the code no better.
+ignore = ["E731"]
+
+[tool.ruff.lint.per-file-ignores]
+# Agent answers are product output; maintainers' tools own their diagnostics.
+"!src/alphalattice/**" = ["T20", "TID251", "D10", "D419"]
+# The command layer: these modules write the terminal answer, so a print there is its output, not
+# a stray one; T20 refuses print in the rest of the library.
+"src/alphalattice/interface/local_application/{cli,client,read_views,retrieval_environment}.py" = ["T20"]
+"src/alphalattice/control/product_host/composition/{entry,retrieval_pack_setup,saved_object_readback}.py" = ["T20"]
+"src/alphalattice/control/product_host/serving.py" = ["T20"]
+# A module inside a private package is not public API, though Ruff counts only its own name.
+"src/alphalattice/**/_*/**" = ["D10"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"sys.stdout" = { msg = "Write through the output owner" }
+"sys.stderr" = { msg = "Write through the output owner or a named stderr exemption" }
+
+[tool.ruff.format]
+line-ending = "lf"
+
+[tool.vulture]
+# Names an interface requires but its implementer does not read; vulture's 100% findings are false positives here.
+ignore_names = [
+    "exc_type", "exc_value", "traceback",  # context-manager protocol arguments (WorkspaceLock.__exit__)
+    "chunk_published",  # progress protocol field, ignored by its one implementer (_FoldCancellation)
+]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+pretty = true
+show_error_codes = true
+explicit_package_bases = true
+mypy_path = "src"
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+module = [
+    "psutil",
+    "psutil.*",
+    "duckdb",
+    "duckdb.*",
+    "pyarrow",
+    "pyarrow.*",
+    "sklearn",
+    "sklearn.*",
+    "statsmodels",
+    "statsmodels.*",
+    "threadpoolctl",
+    "scipy",
+    "scipy.*",
+    "osqp",
+    "osqp.*",
+    "joblib",
+    "joblib.*",
+]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = [
+    "alphalattice.kernel.execution",
+    "alphalattice.kernel.execution.*",
+    "alphalattice.kernel.identity",
+    "alphalattice.kernel.identity.*",
+    "alphalattice.capabilities.domain_contracts.spawn",
+]
+follow_imports = "normal"
+
+[[tool.mypy.overrides]]
+# Read BaseModel's types through the module that defines it.
+module = "pydantic.main"
+follow_imports = "silent"
+
+[tool.pytest.ini_options]
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = "1"
+# `-p no:cacheprovider`: the gate never uses `--lf`/`--ff`, and a `.pytest_cache`
+# written under another security context made every run print a read-only
+# cache warning that had to be read past to find the real output.
+addopts = "--strict-config --strict-markers -p no:cacheprovider"
+# DuckDB copies every row of an execute() result it makes Arrow; the product reads relations.
+filterwarnings = ["error:Arrow output on a DB-API result:UserWarning"]
+pythonpath = ["src", "scripts"]
+testpaths = ["tests"]
+markers = [
+    "private_data: the test writes its seed's market data or Parquet, so it gets a private copy",
+    "small: registered in-memory test size; resource enforcement follows",
+    "medium: registered local integration test size",
+    "large: registered workflow or expensive test size; candidate and nightly obligation",
+    "proves: the registered requirement ids (config/registries/requirements.json) this test proves; find before writing one: python scripts/tests_registry.py find",
+    "untyped_failure: the test makes an operation fail without a product code on purpose; the answer check lets it pass (V449)",
+    "per_file: a structural scan scoped to the changed files; it reads source only through scanned()",
+    "paid_agent: a test that starts a model turn and spends money; only a run with ALPHALATTICE_PAID_AGENT_RUN=1 selects it",
+    "real_evidence: reads a dogfood evidence root declared in the private evidence-root registry; deselected by the routed gate and run explicitly by scripts/check_playpen.py --evidence",
+    "performance: a kernel performance row under a budget; only a serial run with ALPHALATTICE_PERFORMANCE_RUN=1 and the performance group selects it",
+]

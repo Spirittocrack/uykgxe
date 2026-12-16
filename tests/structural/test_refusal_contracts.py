@@ -1,0 +1,263 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+"""Source contracts and whole owner refusal sentences."""
+
+import ast
+import re
+from pathlib import Path
+
+from tests.structural.refusal_support import door_words, refusal_codes
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/run_alphalattice.py"
+
+
+def test_every_refusal_the_client_raises_has_its_own_words() -> None:
+    """Every refusal the client raises has its own words."""
+
+    from alphalattice.interface.local_application import cli_contract
+
+    codes = refusal_codes()["client"]
+    generic = cli_contract.client_refusal("no_owner.unworded")
+    assert "local_client.answer_names_two_books" in codes
+    assert not sorted(c for c in codes if cli_contract.client_refusal(c) == generic)
+
+
+def test_every_task_stop_sentence_fits_its_bound_and_reads_whole() -> None:
+    """Every task stop sentence fits its bound and reads whole."""
+
+    from alphalattice.control.guanyin.data.workspace_maintenance import (
+        maintenance_failure_detail,
+    )
+    from alphalattice.control.product_host.composition.plain_refusals import (
+        STOP_WORDS_BOUND,
+        explain,
+    )
+    from alphalattice.control.product_host.composition.task_recovery import stop_detail
+
+    registered = {"entries": refusal_codes()["all"]}
+    worded = {}
+    for code in registered["entries"]:
+        try:
+            words = explain(code).get("detail")
+        except (KeyError, TypeError, ValueError):
+            continue
+        if words:
+            worded[code] = words
+    assert len(worded) > 50
+    read_whole = refusal_codes()["read_whole"]
+    for code in read_whole:
+        worded[code] = explain(code)["detail"]
+        assert stop_detail("research_experiment", code, "TASK_CONTROL") == worded[code], code
+    long = {code: len(words) for code, words in worded.items() if len(words) > STOP_WORDS_BOUND}
+    assert long == {}, long
+    code = "portfolio_update.revised_split_basis_requires_review:" + "x" * 140
+    assert stop_detail("research_experiment", code, "TASK_CONTROL") == explain(code)["detail"]
+    data = refusal_codes()["maintenance_dict_keys"]
+    assert data and all(len(maintenance_failure_detail(code)) <= STOP_WORDS_BOUND for code in data)
+    # One lookup whatever the Task kind: a code any owner words reads worded for every kind.
+    kinds = (
+        "workspace_data_update",
+        "portfolio_public_watermark_advancement",
+        "research_experiment",
+    )
+    generic = {stop_detail(kind, "no_owner.unworded", "TASK_CONTROL") for kind in kinds}
+    split = sorted(
+        code
+        for code in {*worded, *data}
+        if any(stop_detail(kind, code, "TASK_CONTROL") in generic for kind in kinds)
+    )
+    assert split == [], (len(split), split[:12])
+    # The most actionable words win: a code the Host words reads its words for every kind.
+    door = door_words()
+    lost = sorted(
+        code
+        for code in {*worded, *data}
+        if not code.startswith(("data.", "feature.")) or code not in door
+        if (words := explain(code).get("detail"))
+        and any(
+            stop_detail(kind, code, "TASK_CONTROL") != words[:STOP_WORDS_BOUND] for kind in kinds
+        )
+    )
+    assert lost == [], (len(lost), lost[:12])
+
+
+def test_every_product_text_naming_the_workspace_flag_is_a_kept_full_form() -> None:
+    """Every product text naming the workspace flag is a kept full form."""
+
+    from alphalattice.interface.local_application.cli_contract import refusal_words
+
+    kept = {
+        (
+            "control/product_host/serving.py",
+            "serve_profile",
+        ): "the launcher's own option",
+        ("control/product_host/composition/evidence_authority_setup.py", "<module>"): (
+            "its words: the launcher receives only --workspace"
+        ),
+        ("control/product_host/composition/evidence_authority_setup.py", "_parser"): (
+            "the source setup script's own option"
+        ),
+        ("control/product_host/composition/evidence_authority_setup.py", "setup_arguments"): (
+            "the running Host binds the setup script to its own workspace"
+        ),
+        ("control/product_host/composition/evidence_authority_setup.py", "within_delegation"): (
+            "the setup script's defaults are read for the same bound workspace"
+        ),
+        ("control/product_host/composition/evidence_authority_setup.py", "_typed"): (
+            "the source setup's way on, through the running Host's evidence install or the script "
+            "with none: an acquisition's or a recorded import's check, offered again"
+        ),
+        ("control/product_host/composition/evidence_source_ways.py", "evidence_setup"): (
+            "the source setup's script commands"
+        ),
+        ("control/product_host/composition/evidence_source_ways.py", "source_ways"): (
+            "the official consent way: the person's own command, in their shell"
+        ),
+        ("control/product_host/composition/goals.py", "goal_prompt.command"): (
+            "a /goal prompt opens another session's initial phase"
+        ),
+        ("control/product_host/serving.py", "<module>"): ("the Local Web launcher script's usage"),
+        ("control/product_host/serving.py", "main"): ("the Local Web launcher script's own option"),
+        ("control/product_host/plugins/authoring.py", "<module>"): (
+            "a scaffolded plugin's own test verifies it in the workspace it sits in"
+        ),
+        ("evidence/alternative_evidence/runtime/policy.py", "<module>"): (
+            "the source setup script's command template"
+        ),
+        ("interface/local_application/cli.py", "_command"): "serve's arguments to its launcher",
+        ("control/product_host/serving.py", "_detach"): (
+            "a detached Host's arguments to its own launcher"
+        ),
+        ("control/product_host/serving.py", "stop_command"): (
+            "the stop line: the person's own launch and this workspace's host stop"
+        ),
+        ("control/product_host/serving.py", "link_command"): (
+            "a reuse's fresh link: the person's own launch and this workspace's workbench link"
+        ),
+        ("interface/local_application/cli.py", "_global_options"): "the option and its help",
+        ("interface/local_application/mcp_stdio.py", "run"): "the stdio launcher's own option",
+        ("interface/local_application/cli.py", "_repair"): (
+            "a malformed --workspace's repair, the unexpected case"
+        ),
+        ("interface/local_application/cli.py", "_refused"): (
+            "a line that named no workspace, offered back with one named"
+        ),
+        ("interface/local_application/cli_contract.py", "<module>"): (
+            "the unbound refusals' way on and the binding's words"
+        ),
+        ("interface/local_application/cli_contract.py", "host_checked"): (
+            "a no-Host answer's command that serves the workspace it checked"
+        ),
+        ("interface/local_application/cli_contract.py", "terminal_serve_command"): (
+            "the shared configure and Host-refusal serve command names its workspace"
+        ),
+        ("interface/local_application/cli_contract.py", "entry"): (
+            "the full form, for every workspace but the bound one"
+        ),
+        ("interface/local_application/web.py", "LocalWebApplication._refuse"): (
+            "an idle-closing Host offers a detached restart bound to its own workspace"
+        ),
+        ("interface/local_application/thin_cli.py", "<module>"): (
+            "the console selector uses one spelling for the caller workspace option"
+        ),
+        ("interface/local_application/thin_cli.py", "start_host"): (
+            "the resident Host's detached start for the caller's workspace"
+        ),
+        ("interface/local_application/thin_cli.py", "serve_held"): (
+            "the MCP server's held start for the workspace its tool names"
+        ),
+        ("interface/local_application/client.py", "_write_bundle"): (
+            "where an entry's workspace ends, never printed"
+        ),
+        ("interface/local_application/native_bridge.py", "declaration_setup"): (
+            "a missing declaration's serve and bind, the steps after its configure"
+        ),
+        ("interface/local_application/cli_profile.py", "<module>"): "`session bind`'s help",
+        ("interface/local_application/native_setup.py", "main"): "the bridge setup's bind option",
+        (
+            "interface/local_application/portfolio_research.py",
+            "LocalPortfolioResearchService._manifest",
+        ): "an export's sealed reproduction command",
+        ("investment/portfolio_strategy_lab/application/contracts.py", "export_command"): (
+            "an export's sealed reproduction command"
+        ),
+    }
+    source = SCRIPT.parents[1] / "src" / "alphalattice"
+    found: set[tuple[str, str]] = set()
+
+    def visit(node: ast.AST, owner: str, relative: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            name = owner
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                name = child.name if owner == "<module>" else f"{owner}.{child.name}"
+            if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                if re.search(r"--workspace(?![-\w])", child.value):
+                    found.add((relative, name))
+                continue
+            visit(child, name, relative)
+
+    for path in sorted(source.rglob("*.py")):
+        relative = path.relative_to(source).as_posix()
+        visit(ast.parse(path.read_text(encoding="utf-8")), "<module>", relative)
+    assert found == set(kept), (sorted(found - set(kept)), sorted(set(kept) - found))
+    # backup restore's --workspace-id is a distinct option, not the global workspace flag.
+    naming = {
+        code
+        for code in door_words()
+        if re.search(r"--workspace(?![-\w])", refusal_words(code)["detail"])
+    }
+    # The unexpected case's way on: a folder that holds no workspace names the right one.
+    full_form_refusals = {
+        "research_workspace.manifest_unreadable": "the folder cannot identify its workspace",
+        "native_bridge.not_bound": "the initial session bind must explicitly name its workspace",
+        "native_usage.read_limit_exceeded": (
+            "unbind removes the implicit workspace; changing optional usage requires a fresh "
+            "bind with that exact workspace, not a clean command against an absent binding"
+        ),
+        "native_bridge.existing_configuration_differs": (
+            "changing this Session's scope first removes its implicit workspace"
+        ),
+        "native_bridge.binding_ambiguous": (
+            "an unnamed Session cannot select another Session's implicit workspace"
+        ),
+        "native_bridge.binding_invalid": "an invalid record supplies no implicit workspace",
+        "native_bridge.binding_limit_exceeded": (
+            "an unbound Session can continue with an explicit workspace without replacing records"
+        ),
+        "native_bridge.binding_path_invalid": (
+            "an unsafe record path supplies no implicit workspace"
+        ),
+        "native_bridge.binding_unreadable": "an unreadable record supplies no implicit workspace",
+        "native_bridge.workspace_mismatch": (
+            "another workspace cannot borrow this Session's binding; rebinding names its new scope"
+        ),
+        "native_bridge.bound_in_workspace": (
+            "a binding kept in the workspace's own folder is found from no project"
+        ),
+        "native_bridge.session_not_bound": "an unbound Session has no implicit workspace",
+    }
+    assert naming == set(full_form_refusals)
+
+
+def test_every_research_strategy_refusal_has_its_owner_words():
+    """Control: Every research strategy refusal has its owner words."""
+    from alphalattice.interface.local_application.cli_contract import refusal_words
+
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "src/alphalattice/control/product_host/data_preparation/research_strategy.py"
+    ).read_text(encoding="utf-8")
+    internal = {
+        "research_strategy.evidence_binding_mismatch",
+        "research_strategy.evidence_invalid",
+        "research_strategy.materialized_inputs",
+        "research_strategy.plan_invalid",
+        "research_strategy.retry_requested",
+        "research_strategy.stage_unknown",
+        "research_strategy.task_contract_invalid",
+    }
+    reachable = set(re.findall('"(research_strategy\\.[a-z_]+)', source)) - internal
+    assert reachable
+    risk_study_required = "portfolio_research.risk_study_required"
+    reachable.add(risk_study_required)
+    assert not [code for code in sorted(reachable) if not refusal_words(code)]
+    assert "`risk_task_id`" in refusal_words(risk_study_required)["detail"]

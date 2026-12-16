@@ -1,0 +1,1535 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+"""Conditional Portfolio intent and observed settlement, without a second engine."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from datetime import date, datetime
+from typing import Literal, Self
+from uuid import UUID
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from alphalattice.capabilities.domain_contracts.identity import canonical_hash
+from alphalattice.capabilities.domain_contracts.sealing import (
+    scoped_model_digest,
+    scoped_payload_digest,
+    seal_payload_digest,
+    seal_scoped_model,
+)
+from alphalattice.capabilities.portfolio_backtesting.contracts import (
+    FloatArray,
+    PortfolioCostPolicy,
+    PortfolioPerSideCostAssumption,
+    PortfolioWalkForwardState,
+)
+from alphalattice.capabilities.portfolio_backtesting.execution import (
+    TOLERANCE,
+    drift_holdings,
+    execute_portfolio_entry,
+    mark_book_to_session_close,
+)
+from alphalattice.capabilities.portfolio_backtesting.state import validate_portfolio_state
+from alphalattice.foundation.causal_outcomes.execution.compile import _ELIGIBLE
+from alphalattice.foundation.causal_outcomes.execution.contracts import (
+    CausalExecutionSchedulePoint,
+    LocalQAMarketSnapshot,
+)
+from alphalattice.foundation.causal_outcomes.execution.readers import local_qa_point_rows
+from alphalattice.foundation.market_data_ops.sources.contracts import CorporateActionEvent
+from alphalattice.foundation.market_data_ops.storage.rebase import RawBarRebase
+from alphalattice.investment.portfolio_strategy_lab.application.calibration import (
+    PreparedPortfolioBookInput,
+    PreparedPortfolioComponentInput,
+)
+from alphalattice.investment.portfolio_strategy_lab.application.research_experiment import (
+    SelectedPortfolioBook,
+)
+from alphalattice.investment.portfolio_strategy_lab.application.strategy_package import (
+    FrozenStrategyPackage,
+)
+from alphalattice.investment.portfolio_strategy_lab.application.tranche_book_execution import (
+    CappedSleeveBookProvider,
+    ComponentBookPlan,
+    ComponentBookProvider,
+    build_component_book,
+    first_short_formation,
+)
+from alphalattice.investment.portfolio_strategy_lab.optimizer.service import (
+    _FEASIBILITY_WEIGHT_TOLERANCE,
+)
+from alphalattice.investment.portfolio_strategy_lab.policies.contracts import policy_recipe_hash
+from alphalattice.investment.portfolio_strategy_lab.policies.post_observed_authority import (
+    FrozenHistoricalBookRecipe,
+)
+from alphalattice.investment.portfolio_strategy_lab.policies.tranche_book import TrancheBookRecipe
+from alphalattice.kernel.identity import BLAKE3_PATTERN
+
+
+class _Sealed(BaseModel):  # type: ignore[misc]
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    content_hash: str = Field(pattern=BLAKE3_PATTERN)
+
+    @classmethod
+    def create(cls, **values: object) -> Self:
+        values.pop("content_hash", None)  # a record re-sealed from an earlier one's fields
+        return seal_scoped_model(cls, values, field="content_hash", digest=canonical_hash)
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def identity(self) -> Self:
+        digest = scoped_model_digest(self, "content_hash", digest=canonical_hash)
+        if self.content_hash != digest or not self._parts_sealed():
+            raise ValueError("portfolio_update.identity_invalid")
+        return self
+
+    def _parts_sealed(self) -> bool:
+        """Whether the record's further identities agree with its content; a record has none."""
+        return True
+
+
+class PortfolioEntryBook(_Sealed):
+    """Book immediately after one entry. It contains no later holding return.
+
+    Sleeves remain the policy's target attribution, as in the historical engine;
+    the next projection reconciles failed fills with the executed weights.
+    """
+
+    schedule: CausalExecutionSchedulePoint
+    next_position: int = Field(ge=1)
+    weights: tuple[float, ...]
+    cash: float
+    sleeves: tuple[tuple[float, ...], ...]
+    component_sleeve_counts: tuple[int, ...] = Field(default=(), exclude_if=lambda v: not v)
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def state(self) -> Self:
+        """Require normalized carry and finite sleeves within the optimizer's feasibility bound.
+
+        Returns:
+            This contract after its declared consistency checks.
+
+        Raises:
+            ValueError: Weights/cash/reference state, sleeve shape/finiteness or per-component
+                sleeve count/mass violates the declared carry contract.
+        """
+        weights: FloatArray = np.asarray(self.weights, dtype=np.float64)
+        validate_portfolio_state(
+            PortfolioWalkForwardState(
+                pretrade_weights=weights,
+                pretrade_cash=self.cash,
+                optimizer_reference=weights,
+                optimizer_reference_cash=self.cash,
+            ),
+            len(self.weights),
+        )
+        sleeves: FloatArray = np.asarray(self.sleeves, dtype=np.float64)
+        if (
+            sleeves.ndim != 2
+            or sleeves.shape[1] != weights.size
+            or not np.isfinite(sleeves).all()
+            or np.any(sleeves < -_FEASIBILITY_WEIGHT_TOLERANCE)
+            or (not self.component_sleeve_counts and abs(float(sleeves.sum()) - 1.0) > 1e-8)
+        ):
+            raise ValueError("portfolio_update.sleeve_state_invalid")
+        if self.component_sleeve_counts:
+            if any(n <= 0 for n in self.component_sleeve_counts) or sum(
+                self.component_sleeve_counts
+            ) != len(sleeves):
+                raise ValueError("portfolio_update.component_sleeve_axis_invalid")
+            start = 0
+            for count in self.component_sleeve_counts:
+                if abs(float(sleeves[start : start + count].sum()) - 1.0) > 1e-8:
+                    raise ValueError("portfolio_update.component_sleeve_mass_invalid")
+                start += count
+        return self
+
+
+class PortfolioDecisionCheckpoint(_Sealed):
+    """A full starting state and one fixed model/axis epoch, admitted explicitly.
+
+    An operator's QA admission, or a person's activation of a reviewed book that runs its
+    strategy forward (LS1, OW12): then the person's time and the book are named, and the
+    starting state is that book's sealed last state.
+    """
+
+    kind: Literal["PortfolioDecisionCheckpoint"] = "PortfolioDecisionCheckpoint"
+    purpose: Literal[
+        "POST_OBSERVED_QA_NOT_FORWARD_ADMISSION", "PERSON_ACTIVATED_FORWARD_RESEARCH"
+    ] = "POST_OBSERVED_QA_NOT_FORWARD_ADMISSION"
+    activated_at: datetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    book_task_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    package: FrozenStrategyPackage
+    recipe: FrozenHistoricalBookRecipe
+    selected_book: SelectedPortfolioBook | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    selected_risk_relative: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    ordered_listing_ids: tuple[str, ...]
+    listing_labels: tuple[str, ...]
+    model_authority_hash: str = Field(pattern=BLAKE3_PATTERN)
+    inference_recipe_hash: str = Field(pattern=BLAKE3_PATTERN)
+    epoch_start: date
+    epoch_end: date
+    formation_sessions: tuple[date, ...]
+    initial_book: PortfolioEntryBook
+    source_hashes: tuple[str, ...] = Field(min_length=1)
+    component_authority_hashes: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    component_recipe_hashes: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    lineage_root_hash: str | None = Field(
+        default=None, pattern=BLAKE3_PATTERN, exclude_if=lambda v: v is None
+    )
+    previous_checkpoint_hash: str | None = Field(
+        default=None, pattern=BLAKE3_PATTERN, exclude_if=lambda v: v is None
+    )
+
+    @property
+    def history_hash(self) -> str:
+        """Read the retained continuation lineage root or the checkpoint content fallback.
+
+        Returns:
+            lineage_root_hash when present, otherwise content_hash.
+        """
+        return self.lineage_root_hash or self.content_hash
+
+    @property
+    def model_recipe_hashes(self) -> tuple[str, ...]:
+        """Read per-component model recipes with compatible single-component fallback.
+
+        Returns:
+            Declared component_recipe_hashes, otherwise the one inference_recipe_hash.
+        """
+        return self.component_recipe_hashes or (self.inference_recipe_hash,)
+
+    @property
+    def model_authority_hashes(self) -> tuple[str, ...]:
+        """Read per-component model authority with compatible single-component fallback.
+
+        Returns:
+            Declared component_authority_hashes, otherwise the one model_authority_hash.
+        """
+        return self.component_authority_hashes or (self.model_authority_hash,)
+
+    def calibrates(self, component_index: int) -> bool:
+        """Whether this component's executable policy consumes the causal rank curve."""
+        if self.selected_book is None:
+            return self.recipe.components[component_index].weight_rule == "mu.iv0"
+        policy = self.selected_book.policy
+        return isinstance(policy, TrancheBookRecipe) and policy.consumes_mu
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def binding(self) -> Self:
+        """Require coherent frozen policy, component authority, axes and entry carry position.
+
+        Returns:
+            This contract after its declared consistency checks.
+
+        Raises:
+            ValueError: Package/policy/allocation/component plan disagrees, component model
+                authority is partial, listing/formation/book/sleeve axes differ, entry
+                position/clock is invalid or ordered component authority/recipe hashes contradict
+                the declared aggregate bindings.
+        """
+        policy, component = self.package.frozen_policy, self.recipe.components
+        axis, book = self.ordered_listing_ids, self.initial_book
+        selected = self.selected_book
+        recipe_hash = (
+            self.recipe.recipe_hash if selected is None else policy_recipe_hash(selected.policy)
+        )
+        if selected is None:
+            sleeve_rows = self.recipe.tranches * len(component)
+        else:
+            if len(component) != 1 or self.purpose != "PERSON_ACTIVATED_FORWARD_RESEARCH":
+                raise ValueError("portfolio_update.checkpoint_selection_invalid")
+            sleeve_rows = (
+                selected.policy.tranches if isinstance(selected.policy, TrancheBookRecipe) else 1
+            )
+        if (
+            policy is None
+            or policy.policy_recipe_hash != recipe_hash
+            or (
+                self.selected_risk_relative is not None
+                and (selected is None or selected.risk_surface_hash is None)
+            )
+            or self.package.strategy_id != self.recipe.strategy_id
+            or not component
+            or sum(c.allocation_basis_points for c in component) != 10_000
+            or self.package.component_ids != tuple(c.component_id for c in component)
+            or len(self.package.component_plan) != len(component)
+            or len(self.model_recipe_hashes) != len(component)
+            or (bool(self.component_authority_hashes) != bool(self.component_recipe_hashes))
+            or (len(component) > 1 and not self.component_authority_hashes)
+            or not axis
+            or axis != tuple(sorted(set(axis)))
+            or len(self.listing_labels) != len(axis)
+            or len(book.weights) != len(axis)
+            or len(book.sleeves) != sleeve_rows
+            or (
+                len(component) > 1
+                and book.component_sleeve_counts != (self.recipe.tranches,) * len(component)
+            )
+            or (
+                selected is None
+                and len(self.formation_sessions) <= self.recipe.sizing_activation_formation
+            )
+            or self.formation_sessions != tuple(sorted(set(self.formation_sessions)))
+            or book.next_position >= len(self.formation_sessions)
+            or self.formation_sessions[book.next_position] != book.schedule.entry_session
+            or self.formation_sessions[book.next_position - 1] != book.schedule.formation_session
+            or not self.epoch_start <= book.schedule.entry_session <= self.epoch_end
+        ):
+            raise ValueError("portfolio_update.checkpoint_invalid")
+        if self.component_authority_hashes and (
+            len(self.component_authority_hashes) != len(component)
+            or self.model_authority_hash
+            != canonical_hash(
+                tuple(zip(self.package.component_ids, self.component_authority_hashes, strict=True))
+            )
+            or self.inference_recipe_hash
+            != canonical_hash(
+                tuple(zip(self.package.component_ids, self.component_recipe_hashes, strict=True))
+            )
+        ):
+            raise ValueError("portfolio_update.component_authority_binding_invalid")
+        # A person's activation names its time and its book; a QA admission names neither.
+        forward = self.purpose == "PERSON_ACTIVATED_FORWARD_RESEARCH"
+        if (
+            forward != (self.activated_at is not None)
+            or forward != (self.book_task_id is not None)
+            or (self.activated_at is not None and self.activated_at.utcoffset() is None)
+        ):
+            raise ValueError("portfolio_update.checkpoint_activation_invalid")
+        return self
+
+
+class PortfolioConditionalProposal(_Sealed):
+    """Rule-bound intent: estimates and conditional execution weights are distinct."""
+
+    kind: Literal["PortfolioConditionalProposal"] = "PortfolioConditionalProposal"
+    checkpoint_hash: str
+    input: PreparedPortfolioComponentInput | PreparedPortfolioBookInput
+    book: PortfolioEntryBook
+    schedule: CausalExecutionSchedulePoint
+    source_snapshot_hash: str
+    reference_weights: tuple[float, ...]
+    close_weights: tuple[float, ...]
+    close_cash: float
+    estimated_weights: tuple[float, ...]
+    estimated_weight_changes: tuple[float, ...]
+    estimate_disposition: Literal["CLOSE_MARKED_ESTIMATE_NOT_EXECUTION_TARGET"] = (
+        "CLOSE_MARKED_ESTIMATE_NOT_EXECUTION_TARGET"
+    )
+    execution_semantics: Literal["SEALED_INPUTS_AT_OBSERVED_ENTRY_NO_NEW_RESEARCH"] = (
+        "SEALED_INPUTS_AT_OBSERVED_ENTRY_NO_NEW_RESEARCH"
+    )
+
+
+class PortfolioObservedSettlement(_Sealed):
+    """Retain observed QA entry/outcome state and declared per-side cost lanes.
+
+    Entry settlement carries no realized return; outcome settlement carries all realized gross/net
+    lanes. Daily-bar QA observations do not establish verified venue execution. Optional pretrade
+    weights retain the explicit settled carry axis.
+    """
+
+    kind: Literal["PortfolioObservedSettlement"] = "PortfolioObservedSettlement"
+    phase: Literal["ENTRY_SETTLED", "OUTCOME_SETTLED"]
+    execution_basis: Literal["DAILY_BAR_QA_NOT_VERIFIED_VENUE_EXECUTION"] = (
+        "DAILY_BAR_QA_NOT_VERIFIED_VENUE_EXECUTION"
+    )
+    proposal_hash: str
+    source_snapshot_hash: str
+    formation_session: date
+    entry: PortfolioEntryBook
+    target_weights: tuple[float, ...]
+    turnover: float
+    missed_executions: int = Field(ge=0)
+    pretrade_weights: tuple[float, ...] | None = Field(default=None, exclude_if=lambda v: v is None)
+    cost_fraction_5bps: float
+    cost_fraction_10bps: float
+    gross_return: float | None = None
+    net_return_5bps: float | None = None
+    net_return_10bps: float | None = None
+
+    @model_validator(mode="after")  # type: ignore[untyped-decorator]
+    def outcome(self) -> Self:
+        """Require phase-appropriate returns, finite economics and valid pretrade mass.
+
+        Returns:
+            This contract after its declared consistency checks.
+
+        Raises:
+            ValueError: Pretrade axes/weights/mass are invalid, entry/outcome return presence
+                contradicts phase, or turnover/cost/return values violate finiteness/nonnegative
+                turnover.
+        """
+        if self.pretrade_weights is not None and (
+            len(self.pretrade_weights) != len(self.entry.weights)
+            or not np.isfinite(self.pretrade_weights).all()
+            or any(not -TOLERANCE <= value <= 1.0 + TOLERANCE for value in self.pretrade_weights)
+            or sum(self.pretrade_weights) > 1.0 + TOLERANCE
+        ):
+            raise ValueError("portfolio_update.pretrade_weights_invalid")
+        returns = (self.gross_return, self.net_return_5bps, self.net_return_10bps)
+        if (
+            (self.phase == "ENTRY_SETTLED" and any(v is not None for v in returns))
+            or (self.phase == "OUTCOME_SETTLED" and any(v is None for v in returns))
+            or any(v is not None and not np.isfinite(v) for v in returns)
+            or not np.isfinite(
+                (self.turnover, self.cost_fraction_5bps, self.cost_fraction_10bps)
+            ).all()
+            or self.turnover < 0
+        ):
+            raise ValueError("portfolio_update.settlement_invalid")
+        return self
+
+
+@dataclass(frozen=True)
+class LateSplit:
+    """A split reported after the sessions it moved were issued, with the market store's rebase
+    of the bars before it: its receipt and when it was first observed."""
+
+    listing_id: str
+    effective_date: date
+    new_shares_per_old_share: float
+    observed_at: datetime
+    rebase_receipt_hash: str
+
+
+@dataclass(frozen=True)
+class SplitSpanningHolding:
+    """An issued settlement's holding across a late split: its return as issued and from the
+    rebased prices, and the book's difference for that settlement, its weight times the
+    difference, in basis points. The issued settlement stands as published."""
+
+    proposal_hash: str
+    listing_id: str
+    weight: float
+    issued_return: float
+    rebased_return: float
+    book_effect_bps: float
+
+
+@dataclass(frozen=True)
+class LateSplitDisclosure:
+    """The book continues past splits reported late: each split, every issued publication that
+    observed its unadjusted move, and each issued holding across one valued again from the
+    rebased prices. The effect is the mechanical valuation alone, per settlement and never
+    compounded: it excludes any change to signals, selection or rebalancing."""
+
+    splits: tuple[LateSplit, ...]
+    affected_publication_hashes: tuple[str, ...]
+    holdings: tuple[SplitSpanningHolding, ...]
+    unheld: tuple[tuple[str, str], ...]
+    """Each settlement (proposal hash) and split listing it spans at or below the settlement
+    owner's weight tolerance: named, with no figures."""
+
+
+@dataclass(frozen=True)
+class IssuedChainReads:
+    """What a late split's disclosure reads, only when a split was reported late: an issued
+    observation snapshot by its hash, the issued chain with each publication's settlement axis,
+    and the market store's recorded rebases of the given listings."""
+
+    issued: Callable[[str], LocalQAMarketSnapshot]
+    history: Callable[[], Sequence[tuple[PortfolioUpdatePublication, tuple[str, ...]]]]
+    rebases: Callable[[tuple[str, ...]], Sequence[RawBarRebase]]
+
+
+class PortfolioSourceRevision(_Sealed):
+    """Input-impact evidence, not adoption of a re-optimized historical book."""
+
+    previous_market_hash: str
+    revised_market_hash: str
+    changed_bar_count: int = Field(ge=0)
+    actions_changed: bool
+    continuation_basis: Literal["AS_ISSUED"] = "AS_ISSUED"
+    replay_status: Literal["NOT_ADOPTED_NOT_PERFORMED"] = "NOT_ADOPTED_NOT_PERFORMED"
+    late_split: LateSplitDisclosure | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+UpdateClaim = Literal["TIMELY_RESEARCH_NOT_TRADE_ADVICE", "POST_OBSERVED_QA_NOT_TIMELY_ADVICE"]
+"""What a publication's positions are: research, never trade advice, timely or a replay."""
+
+
+def update_claim(
+    pending: PortfolioConditionalProposal | None, published_at: datetime
+) -> UpdateClaim:
+    """Positions published before their entry open are timely; any other is post-observed."""
+    if pending is not None and published_at < pending.schedule.entry_open_at:
+        return "TIMELY_RESEARCH_NOT_TRADE_ADVICE"
+    return "POST_OBSERVED_QA_NOT_TIMELY_ADVICE"
+
+
+def planned_claim(target: date, data_through: date | None) -> UpdateClaim:
+    """A plan's claim: its entry, the session after `target`, is unobserved until data passes."""
+    if data_through is None or target >= data_through:
+        return "TIMELY_RESEARCH_NOT_TRADE_ADVICE"
+    return "POST_OBSERVED_QA_NOT_TIMELY_ADVICE"
+
+
+class PortfolioUpdatePublication(_Sealed):
+    """Bind a research positions publication to source and continuation authority.
+
+    Pending proposal, observed entry/events, optional source correction and retained HTML identity
+    describe the issued update. Its sealed Risk and CRO statuses remain unevaluated for this
+    proposal; these are research positions, not trade advice.
+
+    `content_hash` seals every field, its rendering's `html_hash` included, and stays its identity
+    in the store and its children's `parent_hash`. `publication_hash` is the same sealed content
+    apart from its rendering, minted at its making: a review names the publication by it
+    (`review_name`), so a re-render of the same content names the same publication. One stored
+    before it was minted has none and is named by its `content_hash`; `names` takes either.
+    """
+
+    kind: Literal["PortfolioUpdatePublication"] = "PortfolioUpdatePublication"
+    plan_hash: str
+    checkpoint_hash: str
+    parent_hash: str | None
+    observed_through: date
+    published_at: datetime
+    book: PortfolioEntryBook
+    pending_proposal: PortfolioConditionalProposal | None
+    active_entry: PortfolioObservedSettlement | None
+    events: tuple[PortfolioObservedSettlement, ...]
+    source_snapshot_hash: str
+    html_hash: str | None = Field(default=None, pattern=BLAKE3_PATTERN)
+    claim: UpdateClaim = "POST_OBSERVED_QA_NOT_TIMELY_ADVICE"
+    risk_status: Literal["NOT_EVALUATED_FOR_THIS_PROPOSAL"] = "NOT_EVALUATED_FOR_THIS_PROPOSAL"
+    cro_status: Literal["NOT_REVIEWED_FOR_THIS_PROPOSAL"] = "NOT_REVIEWED_FOR_THIS_PROPOSAL"
+    input_checkpoint_hash: str | None = Field(
+        default=None, pattern=BLAKE3_PATTERN, exclude_if=lambda v: v is None
+    )
+    revised_source_hash: str | None = Field(
+        default=None, pattern=BLAKE3_PATTERN, exclude_if=lambda v: v is None
+    )
+    source_revision: PortfolioSourceRevision | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    continuation_basis: Literal["AS_ISSUED"] = Field(
+        default="AS_ISSUED", exclude_if=lambda v: v == "AS_ISSUED"
+    )
+    publication_hash: str | None = Field(
+        default=None, pattern=BLAKE3_PATTERN, exclude_if=lambda v: v is None
+    )
+
+    @classmethod
+    def create(cls, **values: object) -> Self:
+        """Seal a publication, minting its rendering-free digest from the content it seals."""
+        values.pop("content_hash", None)  # a record re-sealed from an earlier one's fields
+        values.pop("publication_hash", None)  # minted again from the content it is re-sealed with
+        draft = cls.model_construct(**values, content_hash="0" * 64)
+        values["publication_hash"] = seal_payload_digest(
+            "publication_hash", _rendering_free(draft), digest=canonical_hash
+        )
+        return super().create(**values)
+
+    def _parts_sealed(self) -> bool:
+        """Whether its rendering-free digest, when it has one, is that of its content."""
+        return self.publication_hash is None or self.publication_hash == scoped_payload_digest(
+            _rendering_free(self), "publication_hash", self.publication_hash, digest=canonical_hash
+        )
+
+    @property
+    def review_name(self) -> str:
+        """What a review names this publication by: its rendering-free `publication_hash`, or its
+        `content_hash` when it was stored before that was minted."""
+        return self.publication_hash or self.content_hash
+
+    def names(self, value: str | None) -> bool:
+        """Whether `value` names this publication, as a review or its store names it."""
+        return value is not None and value in (self.content_hash, self.publication_hash)
+
+
+_RENDERING: frozenset[str] = frozenset({"content_hash", "publication_hash", "html_hash"})
+"""The fields a publication's rendering-free identity leaves out: its seals and its rendering."""
+
+
+def _rendering_free(value: PortfolioUpdatePublication) -> dict[str, object]:
+    """A publication's sealed content apart from its rendering, under its own name."""
+    body = value.model_dump(mode="json", exclude=set(_RENDERING))
+    return {"identity": "PortfolioUpdatePublication.publication_hash", "content": body}
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioUpdatePositions:
+    """One source-exact position basis for presentation and downstream review."""
+
+    basis: Literal["CONDITIONAL_ESTIMATE", "OBSERVED_RESEARCH_ENTRY"]
+    position_hash: str
+    schedule: CausalExecutionSchedulePoint
+    weights: tuple[float, ...]
+    preceding: tuple[float, ...] | None
+
+    @property
+    def changes(self) -> tuple[float, ...] | None:
+        """Subtract preceding weights on the exact declared listing axis when available.
+
+        Returns:
+            Ordered current-minus-preceding changes, or None for absent preceding positions.
+
+        Raises:
+            ValueError: Current and preceding weight axes have different lengths.
+        """
+        if self.preceding is None:
+            return None
+        return tuple(a - b for a, b in zip(self.weights, self.preceding, strict=True))
+
+    @property
+    def effective_n(self) -> float:
+        """Compute reciprocal weight concentration for the declared position view.
+
+        Returns:
+            One over summed squared weights, or zero when squared concentration is nonpositive.
+        """
+        hhi = sum(v * v for v in self.weights)
+        return 0.0 if hhi <= 0 else 1.0 / hhi
+
+
+def portfolio_update_positions(
+    value: PortfolioUpdatePublication, history: tuple[PortfolioUpdatePublication, ...] = ()
+) -> PortfolioUpdatePositions:
+    """Read sealed facts, never re-run the book to reconstruct missing facts."""
+    proposal = value.pending_proposal
+    if proposal is not None:
+        if (
+            tuple(
+                a - b
+                for a, b in zip(proposal.estimated_weights, proposal.close_weights, strict=True)
+            )
+            != proposal.estimated_weight_changes
+        ):
+            raise ValueError("portfolio_update.estimate_changes_invalid")
+        return PortfolioUpdatePositions(
+            "CONDITIONAL_ESTIMATE",
+            proposal.content_hash,
+            proposal.schedule,
+            proposal.estimated_weights,
+            proposal.close_weights,
+        )
+    # Later publications can carry the same book after its entry event completed.
+    entries = [
+        entry
+        for publication in (*history, value)
+        for entry in (*publication.events, publication.active_entry)
+        if entry is not None and entry.entry.content_hash == value.book.content_hash
+    ]
+    preceding = entries[-1].pretrade_weights if entries else None
+    return PortfolioUpdatePositions(
+        "OBSERVED_RESEARCH_ENTRY",
+        value.book.content_hash,
+        value.book.schedule,
+        value.book.weights,
+        preceding,
+    )
+
+
+def reindex_entry_book(
+    book: PortfolioEntryBook, before: tuple[str, ...], after: tuple[str, ...]
+) -> PortfolioEntryBook:
+    """Change coordinates only. A carried sleeve is never sold or normalized here."""
+    if before == after:
+        return book
+    if len(before) != len(book.weights) or not set(before) <= set(after):
+        raise ValueError("portfolio_update.carried_listing_cannot_disappear")
+    positions = {listing: i for i, listing in enumerate(before)}
+
+    def remap(row: tuple[float, ...]) -> tuple[float, ...]:
+        return tuple(row[positions[v]] if v in positions else 0.0 for v in after)
+
+    return PortfolioEntryBook.create(
+        **{
+            **{k: getattr(book, k) for k in type(book).model_fields if k != "content_hash"},
+            "weights": remap(book.weights),
+            "sleeves": tuple(remap(row) for row in book.sleeves),
+        }
+    )
+
+
+def transition_decision_checkpoint(
+    previous: PortfolioDecisionCheckpoint,
+    *,
+    candidate_labels: dict[str, str],
+    source_hash: str,
+) -> PortfolioDecisionCheckpoint:
+    """Admitted candidates plus retained valuation names share one history root."""
+    axis = tuple(sorted(set(previous.ordered_listing_ids) | set(candidate_labels)))
+    labels = dict(zip(previous.ordered_listing_ids, previous.listing_labels, strict=True))
+    labels.update(candidate_labels)
+    if axis == previous.ordered_listing_ids:
+        return previous
+    return PortfolioDecisionCheckpoint.create(
+        **{
+            **{k: getattr(previous, k) for k in type(previous).model_fields if k != "content_hash"},
+            "ordered_listing_ids": axis,
+            "listing_labels": tuple(labels[v] for v in axis),
+            "initial_book": reindex_entry_book(
+                previous.initial_book, previous.ordered_listing_ids, axis
+            ),
+            "lineage_root_hash": previous.history_hash,
+            "previous_checkpoint_hash": previous.content_hash,
+            "source_hashes": (previous.content_hash, source_hash),
+        }
+    )
+
+
+def market_on_axis(snapshot: LocalQAMarketSnapshot, axis: tuple[str, ...]) -> LocalQAMarketSnapshot:
+    """Project observed market metadata and rows onto an explicitly admitted listing axis.
+
+    Args:
+        snapshot: Sealed local QA market snapshot.
+        axis: Requested ordered listing axis contained in the snapshot population.
+
+    Returns:
+        Original snapshot for an identical axis, otherwise a re-sealed axis/subset-row projection.
+
+    Raises:
+        ValueError: A requested listing is absent from source authority.
+    """
+    if snapshot.ordered_listing_ids == axis:
+        return snapshot
+    if not set(axis) <= set(snapshot.ordered_listing_ids):
+        raise ValueError("portfolio_update.valuation_axis_missing")
+    return LocalQAMarketSnapshot.create(
+        **{
+            **{k: getattr(snapshot, k) for k in type(snapshot).model_fields if k != "content_hash"},
+            "ordered_listing_ids": axis,
+            "bars": tuple(v for v in snapshot.bars if v.listing_id in axis),
+            "actions": tuple(v for v in snapshot.actions if v.listing_id in axis),
+        }
+    )
+
+
+class SplitBasisRevision(ValueError):
+    """A refused issued basis, with bounded words and the complete changed event subjects."""
+
+    def __init__(
+        self, previous: tuple[CorporateActionEvent, ...], current: tuple[CorporateActionEvent, ...]
+    ) -> None:
+        """Retain changed listing/date pairs and encode only a bounded public subject."""
+        self.pairs = tuple(
+            sorted(
+                {
+                    (v.listing_id, v.effective_date)
+                    for v in (set(previous) ^ set(current)) or set(previous)
+                }
+            )
+        )
+        super().__init__(
+            f"portfolio_update.revised_split_basis_requires_review:{_split_basis_subject(self.pairs)}"
+        )
+
+
+def _split_basis_subject(
+    pairs: tuple[tuple[str, date], ...],
+) -> str:
+    """Name changed split events within the public refusal's bounded subject."""
+    subjects = [f"{listing} effective {effective.isoformat()}" for listing, effective in pairs]
+    subject = ", ".join(subjects)
+    # Retain the first effective date and count, even when its identifier needs shortening.
+    limit = 140
+    if len(subject) > limit:
+        listing, effective = pairs[0]
+        tail = f" effective {effective.isoformat()}" + (
+            f", +{len(pairs) - 1} more" if len(pairs) > 1 else ""
+        )
+        room = limit - len(tail)
+        subject = (listing if len(listing) <= room else listing[: room - len("...")] + "...") + tail
+    return subject
+
+
+def _late_splits(
+    factual: LocalQAMarketSnapshot, issued: LocalQAMarketSnapshot, current: LocalQAMarketSnapshot
+) -> tuple[CorporateActionEvent, ...]:
+    """The splits `current` holds, effective within the issued prefix, that its factual basis did
+    not: reported after the sessions they moved were issued. A split the basis held that `current`
+    changes or no longer holds cannot establish a unit conversion and refuses."""
+    held = tuple(v for v in factual.actions if v.action_kind == "SPLIT")
+    reported = tuple(
+        v
+        for v in current.actions
+        if v.action_kind == "SPLIT"
+        and v.effective_date <= issued.through
+        and v.listing_id in issued.ordered_listing_ids
+    )
+    if not set(held) <= set(reported):
+        raise SplitBasisRevision(held, reported)
+    return tuple(v for v in reported if v not in held)
+
+
+def verify_issued_continuation(
+    previous: LocalQAMarketSnapshot,
+    current: LocalQAMarketSnapshot,
+    *,
+    raw_previous: LocalQAMarketSnapshot | None = None,
+) -> None:
+    """Refuse as `continue_issued_observations` refuses, without building its sealed result.
+
+    A stage that only verifies the as-issued bridge before its own reads (the research update's
+    seal) proves each refusal here; a valid bridge's continued snapshot, built from these
+    validated records, cannot refuse.
+    """
+    _issued_conversions(previous, current, raw_previous)
+
+
+def _issued_conversions(
+    previous: LocalQAMarketSnapshot,
+    current: LocalQAMarketSnapshot,
+    raw_previous: LocalQAMarketSnapshot | None,
+) -> tuple[Callable[[str, date], float], tuple[CorporateActionEvent, ...]]:
+    """The continuation's axis and clock checks, its late splits and each split's factor, every
+    conversion proved against the factual basis bar by bar (`continue_issued_observations`)."""
+    if current.through < previous.through or not set(previous.ordered_listing_ids) <= set(
+        current.ordered_listing_ids
+    ):
+        raise ValueError("portfolio_update.correction_axis_or_clock_invalid")
+    factual = raw_previous or previous
+    if (
+        factual.through != previous.through
+        or factual.ordered_listing_ids != previous.ordered_listing_ids
+    ):
+        raise ValueError("portfolio_update.raw_basis_axis_or_clock_invalid")
+    late = _late_splits(factual, previous, current)
+    splits = []
+    for action in current.actions:
+        if action in late or (
+            action.action_kind == "SPLIT" and action.effective_date > previous.through
+        ):
+            ratio = action.new_shares_per_old_share
+            if ratio is None or not np.isfinite(ratio) or ratio <= 0:
+                raise ValueError("portfolio_update.split_conversion_unavailable")
+            if action.listing_id in previous.ordered_listing_ids:
+                splits.append((action.listing_id, action.effective_date, ratio))
+
+    def factor(listing: str, on: date) -> float:
+        value = 1.0
+        for held, effective, ratio in splits:
+            if held == listing and effective > on:
+                value /= ratio
+        return value
+
+    converted = {held for held, _, _ in splits}
+    if not converted:
+        return factor, late  # no conversion to prove: no bar is read
+    known = {(v.session_date, v.listing_id): v for v in current.bars if v.listing_id in converted}
+    # Establish the conversion from successive factual versions. Issued prices
+    # may deliberately differ after a correction and cannot prove this ratio.
+    for listing in sorted(converted):
+        pairs = [
+            (v, known.get((v.session_date, listing)))
+            for v in factual.bars
+            if v.listing_id == listing
+        ]
+        if (
+            not pairs
+            or any(b is None for _, b in pairs)
+            or not all(
+                b is not None
+                and np.allclose(
+                    np.asarray((a.open, a.high, a.low, a.close)) * factor(listing, a.session_date),
+                    (b.open, b.high, b.low, b.close),
+                    rtol=1e-12,
+                    atol=0,
+                )
+                for a, b in pairs
+            )
+        ):
+            raise ValueError("portfolio_update.split_conversion_unverified")
+    return factor, late
+
+
+def continue_issued_observations(
+    previous: LocalQAMarketSnapshot,
+    current: LocalQAMarketSnapshot,
+    *,
+    raw_previous: LocalQAMarketSnapshot | None = None,
+) -> LocalQAMarketSnapshot:
+    """Keep the issued prefix; only future observations extend its valuation.
+
+    Provider bars are split-adjusted. A split the issued basis did not hold translates each
+    issued bar before its effective date by its factor, one over its ratio, as the market store
+    rebases them; bars from it stand. A newly effective split so moves the whole prefix, and a
+    split reported late the sessions before it. Each conversion is proved against the factual
+    basis, bar by bar. Corrections to an already observed split cannot establish a unit
+    conversion and refuse. Other late revisions remain in the separately sealed current snapshot.
+    """
+    factor, late = _issued_conversions(previous, current, raw_previous)
+    known = {(v.session_date, v.listing_id): v for v in current.bars}
+    for bar in previous.bars:
+        scale = factor(bar.listing_id, bar.session_date)
+        known[bar.session_date, bar.listing_id] = replace(
+            bar,
+            open=bar.open * scale,
+            high=bar.high * scale,
+            low=bar.low * scale,
+            close=bar.close * scale,
+        )
+    old_actions = tuple(
+        replace(v, cash_amount=v.cash_amount * factor(v.listing_id, v.effective_date))
+        if v.cash_amount is not None
+        else v
+        for v in previous.actions
+    )
+    actions = (
+        old_actions
+        + late
+        + tuple(
+            v
+            for v in current.actions
+            if v.effective_date > previous.through
+            or v.listing_id not in previous.ordered_listing_ids
+        )
+    )
+    return LocalQAMarketSnapshot.create(
+        **{
+            **{k: getattr(current, k) for k in type(current).model_fields if k != "content_hash"},
+            "source_hash": canonical_hash(
+                [previous.content_hash, current.content_hash, "AS_ISSUED"]
+                + ([] if raw_previous is None else [raw_previous.content_hash])
+            ),
+            "bars": tuple(known[k] for k in sorted(known)),
+            "actions": tuple(
+                sorted(actions, key=lambda v: (v.listing_id, v.effective_date, v.action_kind))
+            ),
+        }
+    )
+
+
+def _holding_returns(
+    snapshot: LocalQAMarketSnapshot, axis: tuple[str, ...], schedule: CausalExecutionSchedulePoint
+) -> FloatArray:
+    """Each listing's simple return over a holding, on the settlement's axis; NaN where none."""
+    rows = local_qa_point_rows(market_on_axis(snapshot, axis), schedule)
+    return np.asarray(rows.column("simple_return").to_numpy(zero_copy_only=False), dtype=float)
+
+
+def late_split_disclosure(
+    factual: LocalQAMarketSnapshot, continued: LocalQAMarketSnapshot, *, reads: IssuedChainReads
+) -> LateSplitDisclosure | None:
+    """Disclose the splits reported after the sessions they moved were issued, or None.
+
+    `continued` is the sealed continuation the publication values. Each late split is bound to
+    the market store's recorded rebase of its bars, at one over its ratio, and carries the time it
+    was first observed; a split no such rebase records cannot prove its conversion and refuses.
+    Every issued publication observed through a split's effective date is named, and each issued
+    holding whose period spans it is valued again from the rebased prices against the
+    observations its settlement was valued on. The issued publications themselves do not
+    change.
+    """
+    late = _late_splits(factual, factual, continued)
+    if not late:
+        return None
+    recorded = reads.rebases(tuple(sorted({v.listing_id for v in late})))
+    splits = []
+    for action in late:
+        ratio = float(action.new_shares_per_old_share or 0.0)
+        rebase = min(
+            (
+                v
+                for v in recorded
+                if v.listing_id == action.listing_id
+                and v.provider == action.provider
+                and v.ex_date == action.effective_date
+                and v.price_factor == 1.0 / ratio
+                and v.last_session < action.effective_date
+            ),
+            key=lambda v: v.observed_at,
+            default=None,
+        )
+        if rebase is None:
+            raise ValueError("portfolio_update.split_conversion_unverified")
+        splits.append(
+            LateSplit(
+                listing_id=action.listing_id,
+                effective_date=action.effective_date,
+                new_shares_per_old_share=ratio,
+                observed_at=rebase.observed_at,
+                rebase_receipt_hash=rebase.receipt_hash,
+            )
+        )
+    chain = reads.history()
+    holdings: list[SplitSpanningHolding] = []
+    unheld: list[tuple[str, str]] = []
+    for publication, axis in chain:
+        for event in publication.events:
+            if event.phase != "OUTCOME_SETTLED":
+                continue
+            schedule, weights = event.entry.schedule, event.entry.weights
+            spanning = sorted(
+                {
+                    v.listing_id
+                    for v in late
+                    if v.listing_id in axis
+                    and schedule.entry_session < v.effective_date <= schedule.holding_end_session
+                }
+            )
+            # Held as the settlement owner holds it: above its weight tolerance.
+            spanned = [v for v in spanning if weights[axis.index(v)] > TOLERANCE]
+            unheld.extend((event.proposal_hash, v) for v in spanning if v not in spanned)
+            if not spanned:
+                continue
+            before = _holding_returns(reads.issued(event.source_snapshot_hash), axis, schedule)
+            after = _holding_returns(continued, axis, schedule)
+            for listing in spanned:
+                index = axis.index(listing)
+                weight, was, now = weights[index], before[index], after[index]
+                if not np.isfinite(was) or not np.isfinite(now):
+                    raise ValueError("portfolio_update.settlement_invalid")
+                holdings.append(
+                    SplitSpanningHolding(
+                        proposal_hash=event.proposal_hash,
+                        listing_id=listing,
+                        weight=weight,
+                        issued_return=float(was),
+                        rebased_return=float(now),
+                        book_effect_bps=float(weight * (now - was) * 10_000),
+                    )
+                )
+    first = min(v.effective_date for v in late)
+    return LateSplitDisclosure(
+        splits=tuple(splits),
+        affected_publication_hashes=tuple(
+            publication.content_hash
+            for publication, _ in chain
+            if publication.observed_through >= first
+        ),
+        holdings=tuple(holdings),
+        unheld=tuple(unheld),
+    )
+
+
+def source_revision_impact(
+    previous: LocalQAMarketSnapshot | None,
+    current: LocalQAMarketSnapshot,
+    *,
+    continued: LocalQAMarketSnapshot | None = None,
+    reads: IssuedChainReads | None = None,
+) -> PortfolioSourceRevision | None:
+    """Detect revised historical bars/actions relative to a preceding market snapshot.
+
+    Args:
+        previous: Prior source snapshot, or None when no comparison exists.
+        current: Current revised/extended market snapshot.
+        continued: The sealed continuation a publication values, given with `reads`.
+        reads: The issued chain's reads a late split's disclosure takes.
+
+    Returns:
+        Sealed source revision with changed prior-bar count and action-change flag, or None when no
+        prior snapshot/change is observed; at a publication, a split reported after the sessions
+        it moved were issued adds its disclosure (`late_split_disclosure`).
+    """
+    if previous is None:
+        return None
+    known = {(v.session_date, v.listing_id): v for v in current.bars}
+    changed = sum(known.get((v.session_date, v.listing_id)) != v for v in previous.bars)
+    actions_changed = previous.actions != tuple(
+        v
+        for v in current.actions
+        if v.effective_date <= previous.through and v.listing_id in previous.ordered_listing_ids
+    )
+    if not changed and not actions_changed:
+        return None
+    disclosed = (
+        late_split_disclosure(previous, continued, reads=reads)
+        if actions_changed and continued is not None and reads is not None
+        else None
+    )
+    return PortfolioSourceRevision.create(
+        previous_market_hash=previous.content_hash,
+        revised_market_hash=current.content_hash,
+        changed_bar_count=changed,
+        actions_changed=actions_changed,
+        late_split=disclosed,
+    )
+
+
+def _values(values: FloatArray) -> tuple[float, ...]:
+    return tuple(float(v) for v in values)
+
+
+type ForwardBookProvider = Callable[
+    [PortfolioDecisionCheckpoint, PortfolioEntryBook, PreparedPortfolioComponentInput],
+    ComponentBookProvider,
+]
+"""Open the selected executor through the Host's composed, verified sizing owner."""
+
+
+def _provider(
+    checkpoint: PortfolioDecisionCheckpoint,
+    book: PortfolioEntryBook,
+    prepared: PreparedPortfolioComponentInput | PreparedPortfolioBookInput,
+    open_selected_book: ForwardBookProvider | None,
+) -> ComponentBookProvider:
+    if checkpoint.selected_book is not None:
+        if open_selected_book is None or not isinstance(prepared, PreparedPortfolioComponentInput):
+            raise ValueError("portfolio_update.selected_input_invalid")
+        return open_selected_book(checkpoint, book, prepared)
+    recipe = checkpoint.recipe
+    inputs = (
+        prepared.components if isinstance(prepared, PreparedPortfolioBookInput) else (prepared,)
+    )
+    if len(inputs) != len(recipe.components):
+        raise ValueError("portfolio_update.component_input_count_invalid")
+    components = []
+    for index, (component, item) in enumerate(zip(recipe.components, inputs, strict=True)):
+        formation = item.formation_input()
+        if item.ordered_listing_ids != checkpoint.ordered_listing_ids:
+            source_columns = {v: i for i, v in enumerate(item.ordered_listing_ids)}
+            formation = replace(
+                formation,
+                scores=np.asarray(
+                    [
+                        formation.scores[source_columns[v]] if v in source_columns else np.nan
+                        for v in checkpoint.ordered_listing_ids
+                    ]
+                ),
+                decision_eligible=np.asarray(
+                    [
+                        formation.decision_eligible[source_columns[v]]
+                        if v in source_columns
+                        else False
+                        for v in checkpoint.ordered_listing_ids
+                    ],
+                    dtype=np.bool_,
+                ),
+            )
+        # A session whose tradable, scored names are fewer than a rebalance selects is refused
+        # before the update decides anything, by that session, never inside the decision;
+        # the proposal and its settlement both decide through here.
+        if first_short_formation((formation,), selected=recipe.top_k, walked=1) is not None:
+            raise ValueError(f"portfolio_update.eligible_pool_short:{formation.formation_session}")
+        provider = CappedSleeveBookProvider(
+            top_k=recipe.top_k,
+            exit_rank=recipe.exit_rank,
+            tranches=recipe.tranches,
+            aggregate_name_cap=recipe.aggregate_name_cap,
+            aggregate_cap_start_formation=recipe.aggregate_cap_start_formation,
+            formations=(formation,),
+            ordered_listing_ids=checkpoint.ordered_listing_ids,
+            initial_sleeve_weights=np.asarray(
+                book.sleeves[index * recipe.tranches : (index + 1) * recipe.tranches]
+            ),
+            schedule_offset=book.next_position,
+            weight_rule=component.weight_rule,
+            review_phase=recipe.review_phase,
+            sizing_activation_formation=recipe.sizing_activation_formation,
+            sleeve_cap_equal_weight_multiple=recipe.sleeve_cap_equal_weight_multiple,
+        )
+        components.append(
+            ComponentBookPlan(
+                component_id=component.component_id,
+                allocation_basis_points=component.allocation_basis_points,
+                sleeve_rows=recipe.tranches,
+                provider=provider,
+            )
+        )
+    return build_component_book(tuple(components))
+
+
+def require_proposal_position(
+    *,
+    checkpoint: PortfolioDecisionCheckpoint,
+    prepared: PreparedPortfolioComponentInput | PreparedPortfolioBookInput,
+    position: int,
+    expected_session: date,
+) -> None:
+    """PLAN and execution share the same input/epoch/continuation refusal."""
+    day = prepared.formation_session
+    if (
+        prepared.strategy_package_hash != checkpoint.package.package_hash
+        or not set(prepared.ordered_listing_ids) <= set(checkpoint.ordered_listing_ids)
+        or expected_session != day
+        or not 0 <= position < len(checkpoint.formation_sessions)
+        or checkpoint.formation_sessions[position] != day
+        or not checkpoint.epoch_start <= day <= checkpoint.epoch_end
+    ):
+        raise ValueError("portfolio_update.proposal_input_or_position_mismatch")
+    items = prepared.components if isinstance(prepared, PreparedPortfolioBookInput) else (prepared,)
+    if (
+        isinstance(prepared, PreparedPortfolioBookInput)
+        and prepared.component_ids != checkpoint.package.component_ids
+    ):
+        raise ValueError("portfolio_update.component_order_invalid")
+    if len(items) != len(checkpoint.recipe.components):
+        raise ValueError("portfolio_update.component_input_count_invalid")
+    for index, (item, component, recipe_hash) in enumerate(
+        zip(items, checkpoint.recipe.components, checkpoint.model_recipe_hashes, strict=True)
+    ):
+        calibrates = checkpoint.calibrates(index)
+        if (
+            item.component_recipe_hash != recipe_hash
+            or (item.forward_sizing is not None) != (checkpoint.selected_book is not None)
+            or (
+                calibrates
+                and (
+                    item.rule is None
+                    or item.rule.selected_top_k
+                    != (
+                        None if checkpoint.selected_book is None else checkpoint.selected_book.top_k
+                    )
+                    or item.rule.activation_position >= len(checkpoint.formation_sessions)
+                    or checkpoint.formation_sessions[item.rule.activation_position]
+                    != item.rule.activation_session
+                )
+            )
+            or (not calibrates and item.rule is not None)
+            or any(
+                live and score == component.outsider_sentinel
+                for live, score in zip(item.decision_eligible, item.scores, strict=True)
+            )
+        ):
+            raise ValueError("portfolio_update.component_input_policy_invalid")
+
+
+def _decision_eligible_listings(
+    prepared: PreparedPortfolioComponentInput | PreparedPortfolioBookInput,
+) -> set[str]:
+    components = (
+        prepared.components if isinstance(prepared, PreparedPortfolioBookInput) else (prepared,)
+    )
+    return {
+        listing
+        for component in components
+        for listing, eligible in zip(
+            component.ordered_listing_ids, component.decision_eligible, strict=True
+        )
+        if eligible
+    }
+
+
+def make_proposal(
+    *,
+    checkpoint: PortfolioDecisionCheckpoint,
+    book: PortfolioEntryBook,
+    prepared: PreparedPortfolioComponentInput | PreparedPortfolioBookInput,
+    observed: LocalQAMarketSnapshot,
+    open_selected_book: ForwardBookProvider | None = None,
+) -> PortfolioConditionalProposal:
+    """Estimate a conditional formation proposal using explicit observed close marks.
+
+    The numerical owner retains the executed-open reference carry; the close estimate is separate.
+    Held or eligible listings require finite positive observed opens/closes, while unused
+    unsupported listings can contribute zero marks.
+
+    Args:
+        checkpoint: Frozen policy/component/axis and schedule authority.
+        book: Current issued entry-book carry.
+        prepared: Exact formation/component calibration input.
+        observed: QA market observations through this formation on the checkpoint axis.
+
+    Returns:
+        Sealed conditional proposal with open reference, close estimate and estimated target
+        changes.
+
+    Raises:
+        ValueError: Proposal position, source axis/clock/schedule or required observed close marks
+            are invalid.
+    """
+    day = prepared.formation_session
+    require_proposal_position(
+        checkpoint=checkpoint,
+        prepared=prepared,
+        position=book.next_position,
+        expected_session=book.schedule.entry_session,
+    )
+    if observed.ordered_listing_ids != checkpoint.ordered_listing_ids or day != observed.through:
+        raise ValueError("portfolio_update.proposal_input_or_position_mismatch")
+    point = next((v for v in observed.schedule if v.formation_session == day), None)
+    if point is None:
+        raise ValueError("portfolio_update.schedule_missing")
+    bars = {(v.session_date, v.listing_id): v for v in observed.bars}
+    eligible = _decision_eligible_listings(prepared)
+    marks = []
+    for index, listing in enumerate(checkpoint.ordered_listing_ids):
+        bar = bars.get((day, listing))
+        if (
+            bar is None
+            or not np.isfinite((bar.open, bar.close)).all()
+            or min(bar.open, bar.close) <= 0
+        ):
+            if (
+                not any(row[index] > 0 for row in (book.weights, *book.sleeves))
+                and listing not in eligible
+            ):
+                marks.append(0.0)
+                continue
+            raise ValueError("portfolio_update.close_mark_unavailable")
+        marks.append(bar.close / bar.open - 1.0)
+    # The frozen component engine's reference lane is its executed-open proxy.
+    # The explicit close estimate is a different value, never written into carry.
+    close, cash = mark_book_to_session_close(
+        weights=np.asarray(book.weights), cash=book.cash, marks_by_session={day: marks}, session=day
+    )
+    estimate = _provider(checkpoint, book, prepared, open_selected_book)(
+        formation_index=0,
+        reference_weights=np.asarray(book.weights),
+        pretrade_weights=close,
+        decision_mode="REBALANCE",
+    )
+    return PortfolioConditionalProposal.create(
+        checkpoint_hash=checkpoint.content_hash,
+        input=prepared,
+        book=book,
+        schedule=point,
+        source_snapshot_hash=observed.content_hash,
+        reference_weights=book.weights,
+        close_weights=_values(close),
+        close_cash=cash,
+        estimated_weights=_values(estimate.target_weights),
+        estimated_weight_changes=_values(estimate.target_weights - close),
+    )
+
+
+def _drift_to_exit(
+    book: PortfolioEntryBook, observed: LocalQAMarketSnapshot
+) -> tuple[FloatArray, float, float]:
+    rows = local_qa_point_rows(observed, book.schedule).to_pylist()
+    returns = np.asarray(
+        [np.nan if r["simple_return"] is None else r["simple_return"] for r in rows]
+    )
+    if book.schedule.holding_end_session > observed.through:
+        raise ValueError("portfolio_update.holding_observation_pending")
+    return drift_holdings(weights=np.asarray(book.weights), cash=book.cash, returns=returns)
+
+
+def settle_entry(
+    *,
+    checkpoint: PortfolioDecisionCheckpoint,
+    proposal: PortfolioConditionalProposal,
+    observed: LocalQAMarketSnapshot,
+    open_selected_book: ForwardBookProvider | None = None,
+) -> PortfolioObservedSettlement:
+    """Settle a conditional proposal using observed QA entry prices and eligibility.
+
+    Args:
+        checkpoint: Exact policy/component and listing authority.
+        proposal: Issued conditional proposal and carry state.
+        observed: Market observations covering the declared entry session.
+
+    Returns:
+        Entry-settled book/sleeves, actual turnover/missed count and registered 5/10 bps-per-side
+        cost fractions.
+
+    Raises:
+        ValueError: Checkpoint/source/entry-carry binding differs or required entry price/status is
+            absent/unknown.
+    """
+    if (
+        proposal.checkpoint_hash != checkpoint.content_hash
+        or observed.ordered_listing_ids != checkpoint.ordered_listing_ids
+        or proposal.schedule.entry_session > observed.through
+        or proposal.book.schedule.holding_end_session != proposal.schedule.entry_session
+    ):
+        raise ValueError("portfolio_update.entry_observation_or_state_invalid")
+    rows = local_qa_point_rows(observed, proposal.schedule).to_pylist()
+    eligible_statuses = {v.value for v in _ELIGIBLE}
+    pretrade, cash, _ = _drift_to_exit(proposal.book, observed)
+    provider = _provider(checkpoint, proposal.book, proposal.input, open_selected_book)
+    decision = provider(
+        formation_index=0,
+        reference_weights=np.asarray(proposal.reference_weights),
+        pretrade_weights=pretrade,
+        decision_mode="REBALANCE",
+    )
+    eligible = _decision_eligible_listings(proposal.input)
+    for index, row in enumerate(rows):
+        if (
+            checkpoint.ordered_listing_ids[index] in eligible
+            or pretrade[index] > 0
+            or decision.target_weights[index] > 0
+        ):
+            if row["entry_open_split_adjusted"] is None:
+                raise ValueError("portfolio_update.entry_price_missing")
+            if row["entry_status"] == "ELIGIBILITY_UNKNOWN":
+                raise ValueError("portfolio_update.entry_status_unknown")
+    available: np.ndarray[tuple[int], np.dtype[np.bool_]] = np.asarray(
+        [row["entry_status"] in eligible_statuses for row in rows], dtype=np.bool_
+    )
+    executed, executed_cash, turnover, missed = execute_portfolio_entry(
+        decision=decision,
+        pretrade_weights=pretrade,
+        pretrade_cash=cash,
+        execution_available=available,
+    )
+    sleeves = provider.sleeve_state
+    assert sleeves is not None
+    book = PortfolioEntryBook.create(
+        schedule=proposal.schedule,
+        next_position=proposal.book.next_position + 1,
+        weights=_values(executed),
+        cash=executed_cash,
+        sleeves=tuple(_values(row) for row in sleeves),
+        component_sleeve_counts=proposal.book.component_sleeve_counts,
+    )
+    policy = PortfolioCostPolicy()
+    costs = tuple(
+        float(
+            policy.cost_fraction(
+                one_way_turnover=np.asarray([turnover]),
+                cost_bps=PortfolioPerSideCostAssumption.from_bps_per_side(
+                    str(bps)
+                ).platform_cost_bps,
+            )[0]
+        )
+        for bps in (5, 10)
+    )
+    return PortfolioObservedSettlement.create(
+        phase="ENTRY_SETTLED",
+        proposal_hash=proposal.content_hash,
+        source_snapshot_hash=observed.content_hash,
+        formation_session=proposal.schedule.formation_session,
+        entry=book,
+        target_weights=_values(decision.target_weights),
+        turnover=turnover,
+        missed_executions=missed,
+        pretrade_weights=_values(pretrade),
+        cost_fraction_5bps=costs[0],
+        cost_fraction_10bps=costs[1],
+    )
+
+
+def settle_outcome(
+    entry: PortfolioObservedSettlement, observed: LocalQAMarketSnapshot
+) -> PortfolioObservedSettlement:
+    """Settle observed holding outcomes and registered per-side net-return lanes.
+
+    Args:
+        entry: Exact observed entry settlement with retained turnover.
+        observed: QA market observations covering the declared holding exit.
+
+    Returns:
+        Re-sealed outcome settlement with observed source identity, gross return and net 5/10
+        bps-per-side returns.
+    """
+    _, _, gross = _drift_to_exit(entry.entry, observed)
+    policy = PortfolioCostPolicy()
+    net = tuple(
+        float(
+            policy.net_simple_returns(
+                gross_simple_returns=np.asarray([gross]),
+                one_way_turnovers=np.asarray([entry.turnover]),
+                cost_bps=PortfolioPerSideCostAssumption.from_bps_per_side(
+                    str(bps)
+                ).platform_cost_bps,
+            )[0]
+        )
+        for bps in (5, 10)
+    )
+    values = {
+        name: getattr(entry, name) for name in type(entry).model_fields if name != "content_hash"
+    }
+    values.update(
+        phase="OUTCOME_SETTLED",
+        source_snapshot_hash=observed.content_hash,
+        gross_return=gross,
+        net_return_5bps=net[0],
+        net_return_10bps=net[1],
+    )
+    return PortfolioObservedSettlement.create(**values)
+
+
+def advance_decision_state(
+    *,
+    checkpoint: PortfolioDecisionCheckpoint,
+    previous: PortfolioUpdatePublication | None,
+    prepared: PreparedPortfolioComponentInput | PreparedPortfolioBookInput | None,
+    observed: LocalQAMarketSnapshot,
+    plan_hash: str,
+    published_at: datetime,
+    previous_checkpoint: PortfolioDecisionCheckpoint | None = None,
+    revised_source_hash: str | None = None,
+    source_revision: PortfolioSourceRevision | None = None,
+    open_selected_book: ForwardBookProvider | None = None,
+) -> PortfolioUpdatePublication:
+    """Evaluate one observed prefix, then optionally issue the next close proposal."""
+    if observed.ordered_listing_ids != checkpoint.ordered_listing_ids:
+        raise ValueError("portfolio_update.listing_epoch_mismatch")
+    if previous is not None and (
+        previous.checkpoint_hash != checkpoint.history_hash
+        or observed.through < previous.observed_through
+    ):
+        raise ValueError("portfolio_update.parent_or_observation_invalid")
+    book = checkpoint.initial_book if previous is None else previous.book
+    pending = None if previous is None else previous.pending_proposal
+    active = None if previous is None else previous.active_entry
+    prior_checkpoint = previous_checkpoint or checkpoint
+    prior_market = market_on_axis(observed, prior_checkpoint.ordered_listing_ids)
+    events = []
+    if active is not None and active.entry.schedule.holding_end_session <= observed.through:
+        events.append(settle_outcome(active, prior_market))
+        active = None
+    if pending is not None and pending.schedule.entry_session <= observed.through:
+        active = settle_entry(
+            checkpoint=prior_checkpoint,
+            proposal=pending,
+            observed=prior_market,
+            open_selected_book=open_selected_book,
+        )
+        events.append(active)
+        book, pending = active.entry, None
+        if active.entry.schedule.holding_end_session <= observed.through:
+            events.append(settle_outcome(active, prior_market))
+            active = None
+    book = reindex_entry_book(
+        book, prior_checkpoint.ordered_listing_ids, checkpoint.ordered_listing_ids
+    )
+    if pending is not None and prior_checkpoint != checkpoint:
+        raise ValueError("portfolio_update.axis_transition_waits_for_sealed_entry")
+    if active is not None and prior_checkpoint != checkpoint:
+        active = PortfolioObservedSettlement.create(
+            **{
+                **{k: getattr(active, k) for k in type(active).model_fields if k != "content_hash"},
+                "entry": book,
+                "pretrade_weights": None
+                if active.pretrade_weights is None
+                else tuple(
+                    dict(
+                        zip(
+                            prior_checkpoint.ordered_listing_ids,
+                            active.pretrade_weights,
+                            strict=True,
+                        )
+                    ).get(v, 0.0)
+                    for v in checkpoint.ordered_listing_ids
+                ),
+                "target_weights": tuple(
+                    dict(
+                        zip(
+                            prior_checkpoint.ordered_listing_ids, active.target_weights, strict=True
+                        )
+                    ).get(v, 0.0)
+                    for v in checkpoint.ordered_listing_ids
+                ),
+            }
+        )
+    if prepared is not None:
+        if pending is not None:
+            raise ValueError("portfolio_update.previous_entry_pending")
+        pending = make_proposal(
+            checkpoint=checkpoint,
+            book=book,
+            prepared=prepared,
+            observed=observed,
+            open_selected_book=open_selected_book,
+        )
+    if not events and prepared is None and source_revision is None:
+        raise ValueError("portfolio_update.no_new_observations")
+    return PortfolioUpdatePublication.create(
+        plan_hash=plan_hash,
+        checkpoint_hash=checkpoint.history_hash,
+        input_checkpoint_hash=checkpoint.content_hash
+        if checkpoint.lineage_root_hash is not None
+        else None,
+        parent_hash=None if previous is None else previous.content_hash,
+        observed_through=observed.through,
+        published_at=published_at,
+        book=book,
+        pending_proposal=pending,
+        active_entry=active,
+        events=tuple(events),
+        source_snapshot_hash=observed.content_hash,
+        claim=update_claim(pending, published_at),
+        revised_source_hash=revised_source_hash,
+        source_revision=source_revision,
+    )

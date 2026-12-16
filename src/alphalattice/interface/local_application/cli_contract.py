@@ -1,0 +1,2937 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""The CLI's answer, the same shape for every command.
+
+Every command prints one envelope: the operation, an `outcome` of five, the owner's status,
+the owner's body under `data`, its failure code, its words and its next requests, and how
+long the command took. The exit code is `outcome`'s, one for one, so a script or an Agent
+branches on it without reading the body: 0 OK, 1 INVALID_INPUT (the request never reached an
+owner), 2 REFUSED, 3 PENDING (work continues), 4 NO_HOST (no Host answered). The owner's own
+status stays in `data`, unchanged; the CLI renders the owners' words and computes nothing of
+its own. A refusal the client raises itself is read from one table: its outcome, the next
+action and the words.
+"""
+
+from __future__ import annotations
+
+import ast
+import functools
+import json
+import os
+import re
+import shutil
+import sys
+from collections.abc import Callable, Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import date, datetime
+from itertools import pairwise
+from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
+from uuid import UUID
+
+from alphalattice.capabilities.domain_contracts.environment import package_versions
+from alphalattice.capabilities.domain_contracts.project_layout import (
+    BUNDLE_WORKSPACE as BUNDLE_WORKSPACE,
+)
+from alphalattice.capabilities.domain_contracts.project_layout import (
+    REFUSAL_WORDS_RESOURCE,
+    WorkspaceDataRootRefusal,
+    held_serve_data_root,
+    resolve_playpen_root,
+    runtime_json,
+    workspace_in_project,
+)
+from alphalattice.interface.local_application import cli_invocation
+from alphalattice.interface.local_application.cli_invocation import command_prefix
+from alphalattice.interface.local_application.cli_refused import refused as refused
+from alphalattice.interface.local_application.message_catalog import catalog_words
+from alphalattice.interface.local_application.request_offers import (
+    _STAND_IN,
+    _powershell,
+)
+from alphalattice.interface.local_application.request_offers import (
+    bundle_command as bundle_command,
+)
+from alphalattice.interface.local_application.request_offers import (
+    join as join,
+)
+from alphalattice.interface.local_application.request_offers import (
+    offered_requests as offered_requests,
+)
+from alphalattice.interface.local_application.request_offers import (
+    shell as shell,
+)
+from alphalattice.interface.local_application.thin_cli import (
+    AGENT_SESSION_VARIABLES as AGENT_SESSION_VARIABLES,
+)
+from alphalattice.interface.local_application.thin_cli import (
+    CLIENT_HEADER as CLIENT_HEADER,
+)
+from alphalattice.interface.local_application.thin_cli import (
+    DELIVERY_LOST,
+    HOST_ABORTED,
+    HOST_RESIDENT_INVALID,
+    TREE_MEMORY_LIMIT,
+    agent_session_values,
+)
+from alphalattice.interface.local_application.thin_cli import (
+    INSTANCE_HEADER as INSTANCE_HEADER,
+)
+from alphalattice.interface.local_application.thin_cli import (
+    MAXIMUM_REQUEST_BODY_BYTES as MAXIMUM_REQUEST_BODY_BYTES,
+)
+from alphalattice.interface.local_application.thin_cli import (
+    WORKSPACE_HEADER as WORKSPACE_HEADER,
+)
+from alphalattice.kernel.config import data_root
+from alphalattice.kernel.door import (
+    SCHEMA_VERSION as SCHEMA_VERSION,
+)
+from alphalattice.kernel.door import Outcome as Outcome
+from alphalattice.kernel.door import cli_answer
+
+if TYPE_CHECKING:
+    from argparse import ArgumentParser
+
+    from alphalattice.interface.local_application.questions import AnalystReadLimit
+
+
+def _schema_branches(
+    spec: Mapping[str, Any], definitions: Mapping[str, Any]
+) -> list[Mapping[str, Any]]:
+    """Resolve the canonical schema's local reference and union alternatives."""
+    if "$ref" in spec:
+        spec = definitions.get(spec["$ref"].removeprefix("#/$defs/"), {})
+    options = spec.get("anyOf", spec.get("oneOf"))
+    return (
+        [part for option in options for part in _schema_branches(option, definitions)]
+        if options
+        else [spec]
+    )
+
+
+def schema_error_path(
+    path: tuple[Any, ...], schema: Mapping[str, Any]
+) -> tuple[list[Any], list[str]]:
+    """Keep declared locations and name the schema properties at an undeclared key."""
+    definitions = schema.get("$defs", {})
+    nodes, field = [schema], []
+    accepted: list[str] = []
+    for part in path:
+        choices = [choice for node in nodes for choice in _schema_branches(node, definitions)]
+        if isinstance(part, int):
+            known = [item["items"] for item in choices if isinstance(item.get("items"), dict)]
+        else:
+            known = [
+                item["properties"][part] for item in choices if part in item.get("properties", {})
+            ]
+        nodes = known or [
+            item["additionalProperties"]
+            for item in choices
+            if isinstance(item.get("additionalProperties"), dict)
+        ]
+        if isinstance(part, str) and not nodes:
+            properties = {key for item in choices for key in item.get("properties", {})}
+            if properties:
+                accepted = sorted(properties)
+        field.append(part if known else "<unrecognized>")
+    return field, accepted
+
+
+def error_projection(
+    body: Mapping[str, Any],
+    *,
+    locations: list[tuple[Any, ...]] | None = None,
+    schema: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Add registry-owned errors with schema-declared paths, never supplied values or text."""
+    code = refusal_code(body) or body.get("latest_failure_code")
+    if not isinstance(code, str):
+        return {}
+    row = runtime_json("config/registries/refusals.json")["entries"].get(
+        (code or "").partition(":")[0], {}
+    )
+    if not row.get("category"):
+        return {}
+    carried = body.get("error_info") or {}
+    fields = (
+        [schema_error_path(path, schema or {}) for path in locations]
+        if locations is not None
+        else [
+            (list(item["field"]), item.get("accepted_properties", []))
+            for item in carried.get("field_violations", [])
+        ]
+    )
+    if code == "local_client.request_invalid":
+        # JSONPath's root identifies a refusal of the request document as a whole.
+        fields = [(field or ["$"], accepted) for field, accepted in fields] or [(["$"], [])]
+    field_words = str(worded("protocol.error.field"))
+    violations = [
+        {
+            "field": field,
+            "message_id": "protocol.error.field",
+            "message": field_words.format(field=".".join(map(str, field))),
+            **({"accepted_properties": accepted} if accepted else {}),
+        }
+        for field, accepted in fields
+    ]
+    candidate = body.get("message_id", row.get("message_id"))
+    declared = runtime_json("config/registries/messages.json")["entries"].get(
+        candidate if isinstance(candidate, str) else "", {}
+    )
+    message_id = (
+        candidate
+        if declared.get("kind") == "MESSAGE" and not declared.get("arguments")
+        else "protocol.error.summary"
+    )
+    return {
+        "error_info": {
+            "category": row["category"],
+            "domain": row["owner"],
+            "reason": code,
+            "message_id": message_id,
+            "message": str(worded(message_id)).format(reason=code),
+            "field_violations": violations,
+        }
+    }
+
+
+SURFACE_USE: ContextVar[tuple[str, ...]] = ContextVar("surface_use", default=())
+READ_VIEW: ContextVar[tuple[str, tuple[str, ...], Callable[..., dict[str, Any]] | None]] = (
+    ContextVar("read_view", default=("compact", (), None))
+)
+
+
+@functools.cache
+def agent_surface_manifest() -> dict[str, Any]:
+    """Read the shipped compatibility and retirement registry once per process."""
+    path = resolve_playpen_root(Path(__file__)) / "config/registries/agent-surface.json"
+    return json.loads(path.read_bytes())  # type: ignore[no-any-return]
+
+
+def deprecation_notices(
+    operation: str | None, body: Mapping[str, Any], request: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Disclose a retired interface only when this answer actually uses it."""
+    manifest = agent_surface_manifest()
+    used = set(SURFACE_USE.get()) | {f"operation:{operation}"}
+    if READ_VIEW.get()[0] == "full":
+        used.add("view:full")
+    used.update(f"answer:{operation}.{key}" for key in body)
+    used.update(f"request:Request.{key}" for key in request)
+    for key in ("failure_code", "refused"):
+        used.add(f"refusal:{str(body.get(key, '')).partition(':')[0]}")
+    message = request.get("committee_message", body.get("committee_message", body))
+    if isinstance(message, Mapping):
+        used.add(f"message:RULES/{message.get('kind')}")
+    notices = [
+        {"entry": key, **row, "reason": worded(row.get("message_id", row.get("reason")))}
+        for key, row in manifest["retirements"].items()
+        if key in used and row["status"] == "Deprecated"
+    ]
+    return {
+        "surface_version": manifest["surface_version"],
+        **({"deprecations": notices} if notices else {}),
+    }
+
+
+"""The client's wire to the Host: the connection's token, the workspace's key and the Host
+instance, one header each, checked by the Host's boundary (`web.py`)."""
+
+SECTOR_DEVELOPMENT_PUBLISH_PATH: Final = "/api/client/sector-development/publish"
+
+AGENT_VENDOR_HEADER: Final = "X-Alphalattice-Agent-Vendor"
+AGENT_SESSION_HEADER: Final = "X-Alphalattice-Agent-Session"
+GOAL_HEADER: Final = "X-Alphalattice-Goal"
+"""The agent session a request comes from and the goal it names: provenance the client
+declares, never authority and never identity (LAWS ID6, OP13); a session bound to a workspace
+(`session bind`) also takes it as its default, which grants nothing a named `--workspace` would
+not. The Host records them beside what the request did, so a result outlives its session
+and a goal holds what was done for it."""
+
+ANALYST_DISPATCH_HEADER: Final = "X-Alphalattice-Analyst-Dispatch"
+
+LANGUAGE_HEADER: Final = "X-Alphalattice-Language"
+"""The language a command words its answer in (`--lang`), for what the Host itself writes for the
+person; codes, statuses and stored text stay as they are."""
+
+TRACE_VARIABLES: Final = {"TRACEPARENT": "traceparent", "BAGGAGE": "baggage"}  # W3C, as text
+
+AGENT_HOST_WAITS: Final = {
+    "claude-code": "on Claude Code, run this command in the foreground with --max-wait 540 and "
+    "the Bash call's timeout at 600000, and act on its printed answer, which leads with its step; "
+    "at its cap, run the continuation it prints. Never save, cut or parse the answer",
+    "codex": "on Codex with no active goal, register the wake with --notify codex-queue (activity "
+    "wait --task, or an agent verb) and end your turn; the Host's queued line wakes you. Under an "
+    "active goal (get_goal), keep this one call and read its output again at each yield: the "
+    "goal's next turn starts before a queued line is taken. Save the output and use head or tail "
+    "only on the saved file after completion",
+}
+"""Each vendor's own way to wait for a follow, which its first line names."""
+
+_SESSION_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def agent_session(environ: Mapping[str, str]) -> tuple[str, str] | None:
+    """The one agent session a command runs in, as its host names it in the environment.
+
+    Every reader of the session reads it here, so the session a request names and the one its
+    launches count to are the same. Both vendors' variables at once is an agent started
+    inside another, whose session cannot be told apart, so it names none.
+
+    Args:
+        environ: The command's environment.
+
+    Returns:
+        The vendor and the session's id; None for no session, two, or an id not a plain token.
+    """
+    found = [(vendor, value.strip()) for vendor, value in agent_session_values(environ).items()]
+    sessions = [(vendor, value) for vendor, value in found if value]
+    if len(sessions) == 1 and _SESSION_ID.match(sessions[0][1]):
+        return sessions[0]
+    return None
+
+
+def agent_provenance_headers(environ: Mapping[str, str], goal: str | None = None) -> dict[str, str]:
+    """The headers naming the agent session a command runs in, the goal it names and its trace.
+
+    The session is `agent_session`'s; with none named, `--goal` still attributes the request.
+    """
+    session = agent_session(environ)
+    headers: dict[str, str] = {}
+    if session is not None:
+        headers = {AGENT_VENDOR_HEADER: session[0], AGENT_SESSION_HEADER: session[1]}
+    if goal is not None:
+        headers[GOAL_HEADER] = goal
+    for variable, header in TRACE_VARIABLES.items():
+        if (value := environ.get(variable, "")).isascii() and value.isprintable() and value:
+            headers[header] = value
+    return headers
+
+
+@dataclass(frozen=True, slots=True)
+class RequestProvenance:
+    """Who sent one request, as its client declared it: an agent session and a named goal.
+
+    `delegation` is the Host's, never a client's: the person's delegation the request acts under
+    (a first-use goal's), which an owner recording who decided names. `relayed` is the
+    Host's too: the request relays the person's yes, checked against its decision.
+    """
+
+    vendor: str | None = None
+    session: str | None = None
+    goal_id: str | None = None
+    delegation: str | None = None
+    relayed: bool = False
+    analyst_dispatch: bool = False
+    analyst_read_limit: AnalystReadLimit | None = None
+
+    def subject(self) -> dict[str, str]:
+        """The references an activity row records for this request."""
+        return {
+            key: value
+            for key, value in (
+                ("agent_vendor", self.vendor),
+                ("agent_session", self.session),
+                ("goal_id", self.goal_id),
+                ("delegation", self.delegation),
+            )
+            if value is not None
+        }
+
+
+def request_provenance(headers: Mapping[str, str]) -> RequestProvenance | None:
+    """A request's provenance headers, read at the Host's boundary; a malformed one refused."""
+    vendor = headers.get(AGENT_VENDOR_HEADER)
+    session = headers.get(AGENT_SESSION_HEADER)
+    goal = headers.get(GOAL_HEADER)
+    if vendor is None and session is None and goal is None:
+        return None
+    if (vendor is None) != (session is None) or (
+        vendor is not None
+        and (
+            vendor not in {name for name, _ in AGENT_SESSION_VARIABLES}
+            or not _SESSION_ID.match(session or "")
+        )
+    ):
+        raise ValueError("local_web.agent_session_invalid")
+    if goal is not None:
+        try:
+            goal = str(UUID(goal))
+        except ValueError as error:
+            raise ValueError("local_web.goal_header_invalid") from error
+    return RequestProvenance(
+        vendor=vendor,
+        session=session,
+        goal_id=goal,
+        analyst_dispatch=headers.get(ANALYST_DISPATCH_HEADER) == "1",
+    )
+
+
+REQUEST_PROVENANCE: ContextVar[RequestProvenance | None] = ContextVar(
+    "alphalattice_request_provenance", default=None
+)
+"""The provenance of the request the Host's boundary is running: set by `web.py` around one
+external request's handler, read where the Host records what that request did."""
+
+BINDING_NOTICE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "alphalattice_binding_notice", default=None
+)
+"""How the Host bound this request's Session when not in its project: set by the binding owner
+(`native_setup`), reset with the provenance around one request by `web.py`, and carried on its
+answer as `session_binding`, never a silent failure (AUTOBIND)."""
+
+
+def with_binding_notice(answer: object) -> object:
+    """An answer with the binding notice its request left, if it left one."""
+    notice = BINDING_NOTICE.get()
+    if notice is None or not isinstance(answer, dict):
+        return answer
+    return {**answer, "session_binding": notice}
+
+
+ANSWER_LANGUAGE: ContextVar[Literal["en", "zh"]] = ContextVar(
+    "alphalattice_answer_language", default="en"
+)
+"""The language one command words its answer's `detail` in (`--lang`, U19): set by `cli.main`
+around the command; codes, statuses and next actions stay English, for Agents."""
+
+REQUEST_LANGUAGE: ContextVar[Literal["en", "zh"]] = ContextVar(
+    "alphalattice_request_language", default="en"
+)
+"""The language of the command whose request the Host's boundary is running: set by `web.py` from
+`LANGUAGE_HEADER` around one external request's handler, read where the Host writes a page."""
+
+BOUND_WORKSPACE: ContextVar[Path | None] = ContextVar("alphalattice_bound_workspace", default=None)
+"""The workspace this command's agent session is bound to (`session bind`), resolved; None when
+it is bound to none. Set by `cli.main`; a printed command for this workspace leaves
+`--workspace` out (`entry`), since the session's next command finds it the same way."""
+
+WORKSPACE_FROM: ContextVar[Literal["OPTION", "BINDING", "BUNDLE"]] = ContextVar(
+    "alphalattice_workspace_from", default="OPTION"
+)
+"""How this command's workspace was chosen, which every answer's `context` names: named
+by `--workspace`, or the session's binding."""
+
+WORKBENCH_LINK_PATH: Final = "/api/client/workbench/link"
+WORKBENCH_OFFER: ContextVar[dict[str, Any] | None] = ContextVar("cli_workbench_offer", default=None)
+"""The Host's transient Workbench offer for this CLI invocation. None means no CLI is running."""
+
+SESSION_LAUNCHES: ContextVar[int | None] = ContextVar("alphalattice_session_launches", default=None)
+"""How many CLI launches this agent session has made, this one included: set by
+`cli.main` from `count_launch`, carried by every envelope as `session_launches`."""
+
+_LAUNCH_LINE: Final = b"1\n"
+
+
+def count_launch(environment: Mapping[str, str] | None = None) -> int | None:
+    """Count this launch for the agent session the environment names.
+
+    Help and schema launches count as any other, so an agent reads one total against its
+    budget. The count lives in the system's temporary directory, one file per session, never
+    in a workspace, which the Host alone writes. The session is `agent_session`'s, so an agent
+    started inside another, whose session cannot be told apart, counts to neither.
+
+    Args:
+        environment: The process environment; this process's when None.
+
+    Returns:
+        The session's launches so far, this one included; None without an agent session.
+    """
+    named = agent_session(cli_invocation.environment() if environment is None else environment)
+    if named is None:
+        return None
+
+    folder = cli_invocation.temporary() / "alphalattice-cli-launches"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{named[0]}--{named[1].replace(':', '_')}.count"
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+        descriptor = os.open(path, flags, 0o644)
+        try:
+            os.write(descriptor, _LAUNCH_LINE)
+        finally:
+            os.close(descriptor)
+        return path.stat().st_size // len(_LAUNCH_LINE)
+    except OSError:
+        return None  # an unwritable count never stops the command
+
+
+_ZH_TABLE: Final = Path(__file__).parent / "assets" / "workbench-source" / "js" / "data" / "zh.js"
+"""The UI owner's Chinese table, English source text to Chinese; the CLI reads it, never a copy."""
+
+_ZH_STRING: Final = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+_ZH_ENTRY: Final = re.compile(rf"^\s*({_ZH_STRING})\s*:\s*({_ZH_STRING}),?\s*$", re.M)
+
+
+"""The largest request body this service will read, named rather than implied.
+
+Most writes this product takes are one small JSON document -- a spec, a result
+hash, a task id. The largest is a review's structured answer (an Analyst answer
+or a CRO assessment), which travels whole in one request; the bound was raised
+from 64 KiB to 128 KiB for it on 2026-09-25, at the researcher's request. Each
+answer's owner still bounds the answer itself. A bound has to exist somewhere,
+and a bound that is written down and checked *before* the read is the
+difference between refusing an oversized request and allocating for it.
+"""
+
+ROAD_WAIT_EXPIRED: Final = "local_client.road_wait_expired"
+
+
+EXIT_CODES: Final[dict[Outcome, int]] = {
+    "OK": 0,
+    "INVALID_INPUT": 1,
+    "REFUSED": 2,
+    "PENDING": 3,
+    "NO_HOST": 4,
+}
+
+_PENDING_DISPOSITIONS: Final = frozenset(
+    {"ADMITTED", "REUSED_IN_FLIGHT", "RECOVERY_RESUBMITTED", "UPSTREAM_PROMOTION_ADMITTED"}
+)
+_PENDING_STATES: Final = frozenset(
+    {"QUEUED", "RUNNING", "DEFERRED", "REVIEW_PENDING", "CANCEL_REQUESTED", "RECOVERY_REQUIRED"}
+)
+CONTROL_OPERATIONS: Final = frozenset({"CANCEL", "GOAL_ABANDON", "HOST_STOP", "ROAD_CANCEL"})
+"""The operations that stop or cancel work: no ingress capacity holds one behind other work. The
+thin CLI forwards none of them, so each reaches the Host under its own name."""
+_REFUSED_STATES: Final = frozenset({"BLOCKED", "CANCELLED"})
+STOPPED_STATES: Final = _REFUSED_STATES | {"RECOVERY_REQUIRED"}
+"""A Task that moves only on a request: its answer offers that way on, never a wait or a wake."""
+ACTION_STATES: Final = frozenset({"REVIEW_PENDING", "RECOVERY_REQUIRED"})
+"""Pending states that wait on a request, not on time: a review to decide, a Task to recover."""
+WAIT_EXITS: Final[Mapping[str, str]] = {
+    **dict.fromkeys(ACTION_STATES, "NEEDS_DECISION"),
+    "DEFERRED": "DEFERRED",
+}
+"""The pending states every waiter ends on, each with the event it names: a decision or a
+recovery waits on a request, and a deferred Task on its retry time and then on its plan sent
+again, which its read names (`--wait` sat on a deferral the Task never leaves by itself)."""
+
+
+TASK_STATE_FIELDS: Final = ("lifecycle", "task_lifecycle", "status")
+"""Where an answer names its Task's state: ``lifecycle``, ``task_lifecycle`` where its own
+``status`` names something else (a data update, a review), or, as readbacks write it,
+``status`` (OP18)."""
+
+
+def task_state(body: dict[str, Any]) -> str | None:
+    """The Task state an answer carries, wherever it names it (`TASK_STATE_FIELDS`).
+
+    Args:
+        body: The full owner answer.
+
+    Returns:
+        The first Task state named, or nothing when the answer names none.
+    """
+    for field in TASK_STATE_FIELDS:
+        value = body.get(field)
+        if isinstance(value, str) and value in _PENDING_STATES | _REFUSED_STATES:
+            return value
+    return None
+
+
+# Each refusal code's words and way on, now from the shared resource cache (OP4).
+NETWORK_ACCESS_REFUSALS: Final = frozenset(
+    {
+        "research_update.input_source_access_not_admitted",
+        "workspace_data_update.source_access_not_admitted",
+        "workspace_preparation.source_access_not_admitted",
+        "evidence_review.workspace_network_not_allowed",
+    }
+)
+"""Permission refusals whose way on reads the effective network decision (OP5, TE12)."""
+
+
+def refusal_words(
+    code: str, *, workspace: Path | None = None, now: datetime | None = None, for_stop: bool = False
+) -> dict[str, Any]:
+    """A refusal code's words and next action, where the table words it (OP4).
+
+    Args:
+        code: The refusal's code; what follows its first colon fills the words' `{subject}`.
+        workspace: The actual control for network advice; absent context offers a read only.
+        now: The Host's clock, on which a workspace's control is read.
+        for_stop: Select an owner's bounded stop wording, where declared.
+
+    Returns:
+        Its ``detail`` and ``next_action``; empty for a code the table does not word.
+    """
+    base, _sep, subject = code.partition(":")
+    found = runtime_json(REFUSAL_WORDS_RESOURCE).get(base)
+    if found is None:
+        return {}
+    words: dict[str, Any] = {
+        "detail": (
+            found.get("stop_detail", found["detail"]) if for_stop else found["detail"]
+        ).replace("{subject}", subject),
+        "next_action": found["next_action"],
+    }
+    if found.get("message_id"):
+        words["detail"] = worded(found["message_id"])
+        if "{version}" in str(words["detail"]):  # the installed release, from its one owner
+            ((_, version),) = package_versions(("alphalattice",))
+            words["detail"] = str(words["detail"]).replace("{version}", version)
+    if "next_requests" in found:
+        words["next_requests"] = {
+            name: dict(request) for name, request in found["next_requests"].items()
+        }
+    if base == "task_control.queue_full":
+        words["next_requests"] = {"capacity": {"operation": "CPU_BUDGET_SHOW"}}
+    if base in NETWORK_ACCESS_REFUSALS:
+        from alphalattice.control.workspace_runtime.network_access import network_access
+
+        access = network_access(workspace, now=now)
+        decision = access.body(for_refusal=True)
+        prefix = (
+            f"The research update needs {subject}. "
+            if base.startswith("research_update.")
+            else "The command gave SEC consent. "
+            if base == "evidence_review.workspace_network_not_allowed"
+            else ""
+        )
+        if access.decided_by in {"OPERATOR_OFFLINE_SWITCH", "RUN_HELD_OFFLINE"}:
+            words.update(
+                detail=prefix + str(decision["detail"]), next_action=decision["next_action"]
+            )
+        elif workspace is None:
+            words.update(
+                detail=prefix + "Read `network show` for this workspace's effective network "
+                "decision and take its named way on before retrying the refused step.",
+                next_action="READ_NETWORK_ACCESS",
+            )
+        elif access.allowed:
+            words.update(
+                detail=prefix + "Network access is allowed now. Retry the refused step; "
+                "its owner checks any remaining source requirements.",
+                next_action=decision["next_action"],
+            )
+        elif workspace is not None:
+            from alphalattice.interface.local_application.questions import (  # lazy: consent
+                person_question,
+            )
+
+            words["person_questions"] = [person_question("network.workspace_access")]
+        if workspace is not None or access.decided_by != "DEFAULT":
+            words["network_access"] = decision
+    return words
+
+
+def refusal_code(body: Mapping[str, Any]) -> str | None:
+    """The code a refusal answers under.
+
+    Its failure code or `refused` code, else a refused disposition (`REFUSED_NO_BOOK_TO_REVIEW`).
+
+    Args:
+        body: The owner's answer.
+
+    Returns:
+        The code, or None for an answer that names none.
+    """
+    for key in ("failure_code", "refused"):
+        value = body.get(key)
+        if isinstance(value, str) and value:
+            return value
+    for key in ("disposition", "status"):
+        value = body.get(key)
+        if isinstance(value, str) and value.startswith("REFUSED_"):
+            return value
+    return None
+
+
+NETWORK_WORK: Final = frozenset(
+    {
+        "DATA_UPDATE_RUN",
+        "EVIDENCE_INSTALL",
+        "EVIDENCE_PREPARE",
+        "EVIDENCE_REFRESH",
+        "PORTFOLIO_UPDATE_RUN",
+        "RECOVER",
+        "RESEARCH_UPDATE_RUN",
+        "STRATEGY_ACTIVATE",
+        "STRATEGY_ACTIVATE_RUN",
+        "WORKSPACE_PREPARE_CONFIRM",
+    }
+)
+"""The operations whose admitted Task may reach the network: market data, a preparation's
+downloads, SEC filings, and a recovery that resumes any of them."""
+
+
+def disclosed(
+    body: dict[str, object], operation: str, network: Callable[[], dict[str, Any]]
+) -> dict[str, object]:
+    """An owner's answer, with its `network_use` when it admitted network work.
+
+    While the network is on, `network_use` names whose setting allowed it and the one line said
+    for it, which `ask_now` carries as the guide's one-line words. The activity row records the
+    same use, so a Host-run update is disclosed too. `network` reads the control (workspace and
+    clock) only for an admitted network work.
+    """
+    from alphalattice.control.workspace_runtime.network_access import network_access
+
+    if operation not in NETWORK_WORK or "task_id" not in body or refused(body):
+        return body
+    access = network_access(**network())
+    if not access.allowed:
+        return body
+    use = access.use()
+    return {**body, "network_use": use, "ask_now": [use["words"]]}
+
+
+def worded_refusal(
+    body: dict[str, Any], *, workspace: Path | None = None, now: datetime | None = None
+) -> dict[str, Any]:
+    """A refusal as it leaves the Host, with words and a way on (OP4).
+
+    Its owner's words and way on, and, where the owner gave none, its code's own.
+
+    Args:
+        body: The owner's answer.
+        workspace: The actual control whose effective network decision words a refusal.
+        now: The Host's clock, on which that control is read.
+
+    Returns:
+        The refusal with what it lacked filled from the table; any other answer as it is.
+    """
+    code = refusal_code(body) if refused(body) else None
+    if code is None:
+        return body
+    words = refusal_words(code, workspace=workspace, now=now)
+    if code.partition(":")[0] in NETWORK_ACCESS_REFUSALS:
+        source_access = body.get("source_network_access")
+        source_ways = body.get("source_ways")
+        official = source_ways.get("official") if isinstance(source_ways, Mapping) else None
+        recovery = official.get("before") if isinstance(official, Mapping) else None
+        current = words.get("network_access")
+        if (
+            code.partition(":")[0] == "evidence_review.workspace_network_not_allowed"
+            and isinstance(source_access, Mapping)
+            and source_access.get("network_allowed") is False
+            and isinstance(current, Mapping)
+            and current.get("network_allowed") is True
+            and isinstance(recovery, str)
+        ):
+            # An opened control does not replace this Host's denied source transport.
+            words.update(detail=recovery, next_action="READ_NETWORK_ACCESS")
+        # Keep an owner's decoded provider needs while refreshing the actual permission.
+        previous = body.get("detail")
+        if isinstance(previous, str) and previous.startswith("The research update needs "):
+            words["detail"] = (
+                previous.partition(". ")[0] + ". " + str(words["detail"]).partition(". ")[2]
+            )
+        body = {
+            **{key: value for key, value in body.items() if key != "network_access"},
+            **words,
+            "next_requests": {
+                **{
+                    name: request
+                    for name, request in (body.get("next_requests") or {}).items()
+                    if request.get("operation") != "NETWORK_ACCESS_SET"
+                },
+                "network": {"operation": "NETWORK_ACCESS"},
+            },
+        }
+    # An owner that words a refusal under `message` (a bundle's, a contract's located fields)
+    # has worded it: the envelope shows `detail`, so its words are that.
+    said = body.get("message") if isinstance(body.get("message"), str) else None
+    detail = body.get("detail") or said or words.get("detail")
+    missing = {
+        **({} if body.get("detail") or not detail else {"detail": detail}),
+        **(
+            {}
+            if body.get("next_action") or body.get("next_requests") or not words
+            else {"next_action": words["next_action"]}
+        ),
+    }
+    offered = {"next_requests": words["next_requests"]} if "next_requests" in words else {}
+    return {**offered, **body, **missing, **error_projection(body)}
+
+
+def _refusal_body_problem(body: dict[str, Any], *, label: str) -> str | None:
+    """Check a refusal row for words and an actual route or declared manual instruction."""
+    code = refusal_code(body) or body.get("status")
+    lacks = [] if body.get("detail") else ["words"]
+    action = body.get("next_action")
+    catalog_action = refusal_words(str(code)).get("next_action")
+    manual_route = isinstance(action, str) and bool(action) and action == catalog_action
+    request_routes = [
+        request
+        for request in offered_requests(body).values()
+        if _request_route_problem(request) is None
+    ]
+    if not manual_route and not request_routes:
+        lacks.append(
+            "a way on" if not action and not body.get("next_requests") else "a usable way on"
+        )
+    if not lacks:
+        return None
+    return f"{label} {code} lacks " + " and ".join(lacks)
+
+
+def _request_route_problem(request: Mapping[str, Any]) -> str | None:
+    """Whether a request is accepted and names the object its command acts on."""
+    if problem := request_problem(request):
+        return problem
+    operation = str(request.get("operation"))
+    positional = command_table()["positional"].get(operation)
+    if isinstance(positional, str) and not request.get(positional):
+        return f"{positional} is not named"
+    return None
+
+
+def _collection_item_refused(row: Mapping[str, Any]) -> bool:
+    """An item is refused only when its own disposition says so.
+
+    Execution failures and unavailable metadata may carry a `failure_code` while the record
+    itself was read successfully. A collection item therefore needs an explicit refused status
+    or disposition; top-level refusals keep the broader `refused()` semantics.
+    """
+    return any(
+        isinstance(value, str) and (value == "REFUSED" or value.startswith("REFUSED_"))
+        for value in (row.get("status"), row.get("disposition"))
+    )
+
+
+def refusal_problem(
+    body: dict[str, Any],
+    *,
+    operation: str | None = None,
+    collection_fields: tuple[str, ...] = (),
+) -> str | None:
+    """What a refusal lacks of OP4, including refused rows in collection answers.
+
+    Args:
+        body: The answer as it left the Host.
+        operation: The operation whose answer is checked, when available.
+        collection_fields: The answer's registered top-level record arrays or maps, supplied by its
+            answer owner. This checker does not discover operations or answer-model fields.
+
+    Returns:
+        None for an answer without an unheld refusal; else the missing words or usable next step.
+    """
+    if refused(body):
+        if any(
+            isinstance(body.get(field), (list, dict)) and body[field] for field in collection_fields
+        ):
+            return f"{operation} refused the collection while returning item rows"
+        return _refusal_body_problem(body, label="refusal")
+    if operation is None:
+        return None
+    for field in collection_fields:
+        rows = body.get(field)
+        if not isinstance(rows, (list, dict)):
+            continue
+        items = rows.items() if isinstance(rows, dict) else enumerate(rows)
+        for index, row in items:
+            if not isinstance(row, dict) or not _collection_item_refused(row):
+                continue
+            problem = _refusal_body_problem(row, label=f"{operation}.{field}[{index}] refusal")
+            if problem:
+                return problem
+    return None
+
+
+def outcome_of(body: dict[str, Any]) -> Outcome:
+    """The one table from an owner's answer to the CLI's outcome.
+
+    A Task's state counts wherever the answer writes it, ``lifecycle`` or ``status``, over the
+    whole lifecycle: work that waits, runs or awaits a decision is pending, and a blocked or
+    cancelled Task, or a feature trial stopped on a failed step, is refused. A
+    recovery view is the read of a stop, admitted: the stopped Task is its data.
+
+    Args:
+        body: The full owner answer.
+
+    Returns:
+        The CLI outcome.
+    """
+    state = task_state(body)
+    trial = body.get("state") if body.get("status") == "FEATURE_TRIAL" else None
+    stop = state in _REFUSED_STATES and body.get("kind") != "TaskRecoveryView"
+    if refused(body) or stop or trial == "STOPPED":
+        return "REFUSED"
+    disposition = body.get("status", body.get("disposition"))
+    if (
+        body.get("wait_status")
+        or (isinstance(disposition, str) and disposition in _PENDING_DISPOSITIONS)
+        or state in _PENDING_STATES
+        or trial == "RUNNING"
+    ):
+        return "PENDING"
+    return "OK"
+
+
+class ClientRefusal(NamedTuple):
+    """CLI outcome and recovery guidance for a local client refusal."""
+
+    outcome: Outcome
+    next_action: str
+    detail: str
+
+
+_REOPEN = "START_OR_REOPEN_LOCAL_WEB"
+_INSPECT = "RECONNECT_AND_INSPECT_SAME_TASK"
+_FULL = "USE_FULL_RESPONSE_OR_EXACT_SAVED_EXPORT_FOR_THIS_ACTION"
+_DRAFT = "EXPORT_FRESH_EXPERIMENT_DRAFT"
+_BUNDLE = "CHOOSE_A_NEW_BUNDLE_DIRECTORY"
+_DAMAGED = ClientRefusal(
+    "REFUSED",
+    "RESTORE_ANOTHER_GENERATION",
+    "A stored object of this generation no longer matches its digest, so nothing of it "
+    "is trusted; restore an earlier generation with --generation.",
+)
+_ANSWERS_MISSING: Final = ClientRefusal(
+    "INVALID_INPUT",
+    "GIVE_A_FOLDER_WITH_WRITTEN_ANSWERS",
+    "No answer.json was found in the folder or in the folders inside it; this command "
+    "sends the answers the specialists wrote into their bundles. If the review's "
+    "preparation wrote no Analyst bundle because no holding filed anything new "
+    "(NOTHING_NEW), there is nothing to send. Named with `--package`, this answer "
+    "offers that strategy's last published CRO review as `last_review`, with its own "
+    "date and its `review` read. If the CRO's basis changed, no new review could be "
+    "written today: convene the committee on the date's positions without one, say so, "
+    "and name that review with its own date, never as today's.",
+)
+"""`review continue` with no answer to send, the strategy it names after the colon."""
+
+
+_CLIENT_REFUSALS: Final[tuple[tuple[str, ClientRefusal], ...]] = (
+    *(
+        (code, ClientRefusal("INVALID_INPUT", **refusal_words(code)))
+        for code in (
+            "local_client.report_sentence_not_admitted",
+            "local_client.report_route_not_admitted",
+            # a relayed person question, checked before sending (questions.relayed_question)
+            "person_confirmation.question_unknown",
+            "person_confirmation.question_mismatch",
+        )
+    ),
+    *(  # each detail is its registered message, worded in the answer's language
+        (code, ClientRefusal("INVALID_INPUT", "READ_THE_OFFERED_QUESTION", code))
+        for code in (
+            "person_confirmation.question_missing",
+            "person_confirmation.question_words_differ",
+            "person_confirmation.analyst_offer_changed",
+        )
+    ),
+    (
+        "person_confirmation.",
+        ClientRefusal(
+            "INVALID_INPUT", "READ_THE_OFFERED_QUESTION", "person_confirmation.relay_refused"
+        ),
+    ),
+    # First match wins: an exact code before the prefix that also covers it.
+    (
+        "local_client.saved_answer_invalid",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "READ_A_FULL_SAVED_OWNER_ANSWER",
+            "This file is not a full saved owner answer in JSON or safe YAML. Read the file "
+            "the original command saved with --output; its owner fields are at the root, "
+            "not inside a printed CLI envelope. No Host request was sent.",
+        ),
+    ),
+    (
+        "local_client.saved_answer_incomplete",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "READ_A_FULL_SAVED_OWNER_ANSWER",
+            "This file holds a compact or incomplete display. Read the full owner answer "
+            "the original command saved with --output; a compact display cannot supply "
+            "missing values or whole references. No Host request was sent.",
+        ),
+    ),
+    (
+        "local_client.saved_answer_format_unavailable:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "READ_A_FULL_SAVED_OWNER_ANSWER",
+            "This saved display format cannot be read as a full owner answer. Use the JSON "
+            "or YAML file the original command saved with --output. An HTML report is a "
+            "display, not that answer. No Host request was sent.",
+        ),
+    ),
+    (
+        "local_client.saved_answer_section_unknown:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "READ_THE_LISTED_SAVED_SECTIONS",
+            "The saved answer has no part at the path named after the colon. The sections "
+            "field lists paths where reading stopped; --list-sections lists the root paths. "
+            "Read one of those paths from the same file. No Host request was sent.",
+        ),
+    ),
+    (
+        "activity.cursor_invalid",
+        ClientRefusal("INVALID_INPUT", **refusal_words("activity.cursor_invalid")),
+    ),
+    (
+        "activity.observation_id_invalid",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "READ_ACTIVITY_THEN_USE_ITS_COMPLETE_OBSERVATION_ID",
+            "activity.observation_id_invalid",
+        ),
+    ),
+    (
+        "activity.query_selection_conflict",
+        ClientRefusal("INVALID_INPUT", **refusal_words("activity.query_selection_conflict")),
+    ),
+    # `backup restore` is the client's own, with no Host: its refusals too.
+    (
+        "local_client.restore_unavailable",
+        ClientRefusal(
+            "REFUSED",
+            "RUN_THE_INSTALLED_ENTRY",
+            "local_client.restore_unavailable",
+        ),
+    ),
+    (
+        "workspace_backup.workspace_id_",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "NAME_THE_WORKSPACE_ID",
+            "A workspace's backups are found by its identity: its manifest cannot be read, "
+            "so name it with --workspace-id, as a directory name.",
+        ),
+    ),
+    # A workspace plugin's template and checks: each refusal says the way on (OP12).
+    (
+        "local_client.plugin_unavailable",
+        ClientRefusal(
+            "REFUSED",
+            "RUN_THE_INSTALLED_ENTRY",
+            "local_client.plugin_unavailable",
+        ),
+    ),
+    (
+        "plugin_new.exists:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "NAME_ANOTHER_PLUGIN_OR_EDIT_ITS_FILES",
+            "plugin_new.exists",
+        ),
+    ),
+    (
+        "plugin_new.name_invalid:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "NAME_THE_PLUGIN_AGAIN",
+            "plugin_new.name_invalid",
+        ),
+    ),
+    (
+        "plugin_new.outside_workspace:",
+        ClientRefusal(
+            "REFUSED",
+            "REPLACE_THE_LINKED_PLUGINS_FOLDER",
+            "plugin_new.outside_workspace",
+        ),
+    ),
+    (
+        "plugin_new.workspace_absent",
+        ClientRefusal("REFUSED", "SERVE_A_RESEARCH_WORKSPACE", "plugin.workspace_absent"),
+    ),
+    (
+        "plugin_verify.workspace_absent",
+        ClientRefusal("REFUSED", "SERVE_A_RESEARCH_WORKSPACE", "plugin.workspace_absent"),
+    ),
+    (
+        "plugin_verify.",
+        ClientRefusal(
+            "REFUSED",
+            "CHANGE_THE_PLUGIN_THEN_VERIFY_AGAIN",
+            "plugin_verify.check_failed",
+        ),
+    ),
+    # A model's scaffold and contract (EX): each refusal says the way on (OP12).
+    (
+        "local_client.sandbox_unavailable",
+        ClientRefusal(
+            "REFUSED",
+            "RUN_THE_INSTALLED_ENTRY",
+            "local_client.sandbox_unavailable",
+        ),
+    ),
+    (
+        "model_sandbox.host_serving",
+        ClientRefusal(
+            "REFUSED",
+            "STOP_THE_HOST_THEN_SANDBOX",
+            "A sandbox copies the workspace at rest: stop the Host that serves it (`host stop`), "
+            "run the sandbox, and start the Host again.",
+        ),
+    ),
+    (
+        "model_sandbox.no_alpha_study",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "GIVE_AN_ALPHA_STUDY_WITH_--file",
+            "model_sandbox.no_alpha_study",
+        ),
+    ),
+    (
+        "model_sandbox.study_names_no_model",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "GIVE_AN_ALPHA_MODEL_STUDY_WITH_--file",
+            "The study names no model to put this one in place of (a lifecycle study declares "
+            "a component's recipe); give an Alpha model-development study with --file, or none "
+            "for the latest published one.",
+        ),
+    ),
+    (
+        "model_sandbox.",
+        ClientRefusal(
+            "REFUSED",
+            "READ_THE_STUDY_OR_THE_COPY_AND_SANDBOX_AGAIN",
+            "The sandbox's study or its copy refused, as the code names; `--keep` keeps the "
+            "copy to read.",
+        ),
+    ),
+    (
+        "model_extension.editable_checkout_required",
+        ClientRefusal(
+            "REFUSED",
+            "AUTHOR_THE_MODEL_IN_AN_EDITABLE_CHECKOUT",
+            "model_extension.editable_checkout_required",
+        ),
+    ),
+    (
+        "model_extension.library_outside_lock:",
+        ClientRefusal(
+            "REFUSED",
+            "ASK_A_PERSON_TO_APPROVE_THE_DEPENDENCY",
+            "A library outside the locked environment is a new dependency: a person approves "
+            "it first, and nothing is written until the lock holds it.",
+        ),
+    ),
+    (
+        "model_extension.entry_exists:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "NAME_ANOTHER_MODEL_OR_EDIT_ITS_FILES",
+            "A model of this id is installed or already scaffolded: give the declaration "
+            "another model_id, or edit the files already written.",
+        ),
+    ),
+    (
+        "model_extension.not_found:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "SCAFFOLD_THE_MODEL_FIRST",
+            "model_extension.not_found",
+        ),
+    ),
+    (
+        "model_declaration.",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "CORRECT_THE_DECLARATION",
+            "model_declaration.correct_fields",
+        ),
+    ),
+    (
+        "search_axes.",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "CORRECT_THE_DECLARATION",
+            "The declaration's axes are malformed; the code names the axis to correct.",
+        ),
+    ),
+    (
+        "model_extension.",
+        ClientRefusal(
+            "REFUSED",
+            "CORRECT_THE_MODEL_AND_CHECK_AGAIN",
+            "model_extension.check_failure",
+        ),
+    ),
+    (
+        "model_contract.",
+        ClientRefusal(
+            "REFUSED",
+            "CORRECT_THE_MODEL_AND_CHECK_AGAIN",
+            "model_contract.check_failure",
+        ),
+    ),
+    (
+        "workspace_backup.restore_target_",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "CHOOSE_A_NEW_RESTORE_DIRECTORY",
+            "A restore writes onto a new or empty directory, outside the backup root and "
+            "the workspace; name another --dir.",
+        ),
+    ),
+    (
+        "workspace_backup.generation_not_found",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "NAME_A_KEPT_GENERATION",
+            "No generation kept for this workspace directory has a hash beginning so, or none "
+            "is kept there; `backup list` lists the kept generations, and a restore takes a "
+            "hash as it shows it.",
+        ),
+    ),
+    (
+        "workspace_backup.generation_ambiguous",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "GIVE_MORE_OF_THE_GENERATION_HASH",
+            "Two or more kept generations begin with that value; give more of the hash, as "
+            "`backup list --view full` shows it whole.",
+        ),
+    ),
+    (
+        "workspace_backup.root_inside_workspace",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "NAME_A_BACKUP_ROOT_OUTSIDE_THE_WORKSPACE",
+            "A backup root inside the workspace would be lost with it; name one outside "
+            "with --root.",
+        ),
+    ),
+    ("workspace_backup.object_invalid", _DAMAGED),
+    ("workspace_backup.table_not_held", _DAMAGED),
+    (
+        "local_client.service_not_running",
+        ClientRefusal(
+            "NO_HOST",
+            _REOPEN,
+            "No Host serves this workspace, so nothing was sent. Start one with "
+            "`serve --no-browser --detach`, which returns once it serves, or open the Local Web.",
+        ),
+    ),
+    (
+        "local_client.connection_lost_task_may_still_run",
+        ClientRefusal(
+            "NO_HOST",
+            _INSPECT,
+            "The connection to the Host was lost while the request was in flight, so whether "
+            "it ran is unknown. Inspect the same Task before sending work again.",
+        ),
+    ),
+    (
+        "spawn.tree_memory_limit",
+        ClientRefusal(
+            "NO_HOST",
+            _INSPECT,
+            "spawn.tree_memory_limit.delivery",
+        ),
+    ),
+    (
+        "spawn.host_aborted",
+        ClientRefusal(
+            "NO_HOST",
+            _INSPECT,
+            "spawn.host_aborted.delivery",
+        ),
+    ),
+    (
+        "local_client.connection_lost_read",
+        ClientRefusal(
+            "NO_HOST",
+            "SEND_THE_SAME_READ_AGAIN",
+            "The connection to the Host was lost while this read was in flight. A read changes "
+            "nothing, so send the same request again, which this answer offers.",
+        ),
+    ),
+    (
+        ROAD_WAIT_EXPIRED,
+        ClientRefusal("PENDING", "SEND_THE_SAME_REQUEST_AGAIN", ROAD_WAIT_EXPIRED),
+    ),
+    (
+        "local_client.flow_deadline",
+        ClientRefusal("REFUSED", _INSPECT, "local_client.flow_deadline"),
+    ),
+    (
+        "local_client.first_use_progress_full",
+        ClientRefusal("REFUSED", _INSPECT, "local_client.first_use_progress_full"),
+    ),
+    (
+        "data_layer.host_running",
+        ClientRefusal(
+            "REFUSED",
+            "USE_THE_SERVING_HOST_OR_NAME_A_FRESH_DATA_ROOT",
+            "host.contact.occupied",
+        ),
+    ),
+    (
+        "local_client.host_handover_pending",
+        ClientRefusal(
+            "REFUSED",
+            "RETRY_AFTER_THE_HOST_RELEASES_THE_ROOT",
+            "host.contact.handover_pending",
+        ),
+    ),
+    (
+        "local_client.codex_loopback_denied",
+        ClientRefusal(
+            "REFUSED",
+            "ASK_FOR_CODEX_NETWORK_ACCESS",
+            "host.contact.codex_loopback_denied",
+        ),
+    ),
+    (
+        "local_client.connection_not_local",
+        ClientRefusal(
+            "REFUSED",
+            _REOPEN,
+            "host.contact.nonlocal",
+        ),
+    ),
+    (
+        "local_client.connection_unreadable",
+        ClientRefusal(
+            "NO_HOST",
+            _REOPEN,
+            "This workspace's connection record cannot be read; starting its Host writes it.",
+        ),
+    ),
+    (
+        "local_client.workspace_mismatch",
+        ClientRefusal(
+            "NO_HOST",
+            _REOPEN,
+            "The connection record names another workspace, so no Host serves this one.",
+        ),
+    ),
+    (
+        "local_client.connection_path_escapes_workspace",
+        ClientRefusal(
+            "REFUSED",
+            _REOPEN,
+            "local_client.connection_path_escapes_workspace",
+        ),
+    ),
+    (
+        "local_client.connection_owner_mismatch",
+        ClientRefusal(
+            "NO_HOST",
+            "STOP_THE_HOST_THAT_WROTE_IT",
+            "local_client.connection_owner_mismatch",
+        ),
+    ),
+    (
+        "local_client.http_refused:",
+        ClientRefusal(
+            "REFUSED",
+            _INSPECT,
+            "The Host answered with the HTTP status after the colon and no owner's answer, so "
+            "whether the request ran is unknown. Inspect the same Task before sending work again.",
+        ),
+    ),
+    (
+        "local_client.compact_reference_requires_full_response:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            _FULL,
+            "The compact view left out the part named after the colon, which this continues "
+            "from: continue from a full response (--view full) or the exact --output file.",
+        ),
+    ),
+    (
+        "local_client.operation_document_has_no_next_request",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "USE_REQUEST_FILE_FOR_OPERATIONS_OR_RESPONSE_FROM_WITH_ACTION",
+            "local_client.operation_document_has_no_next_request",
+        ),
+    ),
+    (
+        "local_client.operation_has_no_editable_declaration:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "SAVE_THE_DECLARATION_FROM_ITS_AUTHORING_READ",
+            "The selected operation named after the colon reads execution results, not an "
+            "editable declaration; use study export or the retained study preview, or feature "
+            "controls or the Feature catalog readback, to save its declaration.",
+        ),
+    ),
+    (
+        "local_client.operation_has_no_declaration_file:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "GIVE_OPEN_REQUEST_FIELDS_WITH_CHOICES",
+            "The selected operation named after the colon takes no declaration file; "
+            "keep --from and --action, and give its open request fields with --choices.",
+        ),
+    ),
+    (
+        "local_client.request_file_or_selected_response_required",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "USE_REQUEST_FILE_FOR_OPERATIONS_OR_RESPONSE_FROM_WITH_ACTION",
+            "`request` sends a request file (`--file`) or continues a saved answer (`--from`, "
+            "with `--action` naming one of its next requests); `--action` needs `--from`.",
+        ),
+    ),
+    (
+        # Before the broad prefix below, which matched it first.
+        "local_client.next_request_needs_choice:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "GIVE_THE_CHOICE_WITH_THE_SAME_ACTION",
+            "local_client.next_request_needs_choice",
+        ),
+    ),
+    (
+        "local_client.next_request_",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "CHOOSE_ONE_OFFERED_NEXT_REQUEST",
+            "The answer offers next requests, and the command names none of them it can "
+            "send; the ones offered follow the code.",
+        ),
+    ),
+    (
+        "local_client.response_reference_",
+        ClientRefusal(
+            "INVALID_INPUT",
+            _FULL,
+            "The --from file does not hold the reference this command needs; continue from "
+            "the full answer that named it.",
+        ),
+    ),
+    (
+        "local_client.bound_reference_override:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "OMIT_THE_FLAG_THE_RESPONSE_ALREADY_BINDS",
+            "The --from answer already binds this field, and a flag does not change it.",
+        ),
+    ),
+    (
+        "local_client.answer_names_two_books",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "CONTINUE_FROM_THE_BOOKS_OWN_ANSWER",
+            "local_client.answer_names_two_books",
+        ),
+    ),
+    (
+        "local_client.alpha_comparison_reopen_unavailable",
+        ClientRefusal(
+            "REFUSED",
+            "OPEN_THE_ALPHA_PAGE",
+            "The comparison's answer does not name both studies and both candidates, so no "
+            "link reopens it; the answer stands as returned, and the Alpha page chooses the pair.",
+        ),
+    ),
+    (
+        "local_client.plan_file_or_draft_document_required",
+        ClientRefusal(
+            "INVALID_INPUT",
+            _DRAFT,
+            "A plan is made from a draft (--from) or a plan file.",
+        ),
+    ),
+    (
+        "local_client.document_empty",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "WRITE_THE_DOCUMENT_INTO_THE_FILE",
+            "The file is empty: nothing was written into it. Write the answer's JSON or the "
+            "request's YAML into it, then send it again.",
+        ),
+    ),
+    (
+        "local_client.document_missing",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "CHECK_THE_FILE_PATH",
+            "No file is at the path `document_location.file` names: send the path an answer "
+            "named or your own --output wrote, as written (a relative path resolves from the "
+            "shell's directory), then send it again.",
+        ),
+    ),
+    (
+        "local_client.field_given_twice:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "GIVE_EACH_FIELD_ONCE",
+            "A field was given twice, by a flag, --file or --choices (the code names it): give "
+            "each field once; --choices only fills what the saved answer's request leaves open.",
+        ),
+    ),
+    (
+        "local_client.document_too_large",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "SEND_A_SMALLER_DOCUMENT",
+            "The document is larger than one request carries: `document_size` gives its bytes "
+            "and the bound. Cite exact reads by their requests (a goal submission's "
+            "`references`) instead of pasting whole answers into it, then send it again.",
+        ),
+    ),
+    (
+        # A document's own syntax, named at the line and column where reading stopped (AX15).
+        "local_client.document_unreadable",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "CORRECT_THE_DOCUMENT_WHERE_READING_STOPPED",
+            "The document does not read as YAML or JSON; reading stopped at the line and "
+            "column named. Read the offered schema and correct its syntax there "
+            "(in YAML, quote a value holding a colon "
+            "followed by a space) and send it again.",
+        ),
+    ),
+    (
+        "local_client.document_",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "CHECK_INPUT_DOCUMENT_AND_SCHEMA",
+            "local_client.document_shape",
+        ),
+    ),
+    (
+        "local_client.operation_unknown",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "READ_CAPABILITIES",
+            "No operation has that name; `nearest_operations` names the closest, and "
+            "`operation list` lists them all.",
+        ),
+    ),
+    (
+        "local_client.request_invalid",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "READ_CAPABILITIES_SCHEMA",
+            "local_client.request_invalid",
+        ),
+    ),
+    (
+        "local_client.boolean_invalid",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "WRITE_TRUE_OR_FALSE",
+            "A yes-or-no field takes true or false, and nothing else.",
+        ),
+    ),
+    (
+        "local_client.declaration_unavailable",
+        ClientRefusal(
+            "REFUSED",
+            "SAVE_THE_DECLARATION_FROM_CONTROLS_OR_A_DRAFT",
+            "This answer carries no editable declaration; `study controls`, `study "
+            "draft` and `feature controls` answer with one, and --output saves this answer whole.",
+        ),
+    ),
+    (
+        "local_client.section_unknown:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "ASK_FOR_A_PART_THE_ANSWER_HAS",
+            "local_client.section_unknown",
+        ),
+    ),
+    (
+        "local_client.usage_invalid",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "READ_HELP",
+            "The command line does not parse; `--help` after the verb shows its arguments.",
+        ),
+    ),
+    (
+        "local_client.workspace_absent",
+        ClientRefusal("REFUSED", "USE_THE_INTENDED_WORKSPACE", "local_client.workspace_absent"),
+    ),
+    # A workspace left out is the session's binding's, or refused in words.
+    (
+        "local_client.workspace_unbound",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "NAME_THE_WORKSPACE_OR_BIND_THIS_SESSION",
+            "local_client.workspace_unbound",
+        ),
+    ),
+    (
+        "local_client.workspace_bound_to_another_session",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "NAME_THE_WORKSPACE",
+            "local_client.workspace_bound_to_another_session",
+        ),
+    ),
+    (
+        "local_client.session_unnamed",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "BIND_FROM_INSIDE_THE_AGENT_SESSION",
+            "local_client.session_unnamed",
+        ),
+    ),
+    (
+        "local_client.session_bind_refused:",
+        ClientRefusal(
+            "REFUSED",
+            "RESOLVE_THE_NAMED_CAUSE_THEN_BIND",
+            "The binding was refused for the reason its code names after the colon, and nothing "
+            "was written: `native_bridge.project_declaration_missing`, no folder up from here "
+            "holds this host's AlphaLattice project declaration (configure the project, then "
+            "bind); `native_bridge.existing_configuration_differs`, this exact host/Session "
+            "already has another workspace or usage scope: run `alphalattice session unbind` "
+            "inside this Session, then bind again. A new Session binds independently; "
+            "`native_bridge.workspace_missing`, the workspace named is not a folder; "
+            "`native_bridge.files_unavailable`, a path other than the project's binding cannot be "
+            "written (a project binding the sandbox denies is kept in the workspace instead).",
+        ),
+    ),
+    (
+        "local_client.session_unbind_refused:",
+        ClientRefusal(
+            "REFUSED",
+            "RESOLVE_THE_NAMED_CAUSE_THEN_UNBIND",
+            "local_client.session_unbind_refused",
+        ),
+    ),
+    (
+        "local_client.output_write_refused",
+        ClientRefusal(
+            "REFUSED",
+            "USE_STDOUT_OR_A_WRITABLE_UNUSED_OUTPUT_PATH",
+            "The answer could not be written to --output; it is printed here instead.",
+        ),
+    ),
+    (
+        "local_client.output_format_unavailable:",
+        ClientRefusal(
+            "REFUSED",
+            "USE_JSON_OR_A_FORMAT_PROVIDED_BY_THIS_OPERATION",
+            "This answer has no such format; json and yaml always exist, html for a report.",
+        ),
+    ),
+    (
+        "local_client.dated_position_requires_json",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "USE_REPORT_SESSION_WITH_JSON_OR_EXPORT_THE_UNCHANGED_WHOLE_HTML_REPORT",
+            "A dated position reads only as JSON; the HTML report is exported whole.",
+        ),
+    ),
+    (
+        "local_client.output_exists_choose_another_path",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "CHOOSE_UNUSED_OUTPUT_PATH",
+            "local_client.output_exists_choose_another_path",
+        ),
+    ),
+    (
+        "local_client.output_",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "CHOOSE_UNUSED_OUTPUT_PATH",
+            "The output cannot replace this file; only a saved refusal without an admitted "
+            "Task can be replaced. Choose an unused writable path.",
+        ),
+    ),
+    ("local_client.review_answers_missing", _ANSWERS_MISSING),
+    ("local_client.review_answers_missing:", _ANSWERS_MISSING),
+    (
+        "local_client.cro_directory_required",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "GIVE_A_NEW_CRO_FOLDER",
+            "The Analysts' answers are accepted and the CRO's bundle is offered; name a new "
+            "or empty folder for it with --cro-dir and run the command again.",
+        ),
+    ),
+    (
+        "local_client.bundle_directory_exists",
+        ClientRefusal(
+            "INVALID_INPUT",
+            _BUNDLE,
+            "The directory contains unrelated or changed output. Choose a new or empty "
+            "directory, or continue this review's matching output. Existing files are kept.",
+        ),
+    ),
+    (
+        "local_client.bundle_",
+        ClientRefusal(
+            "REFUSED",
+            _BUNDLE,
+            "The bundle could not be written from the Host's answer.",
+        ),
+    ),
+    (
+        "local_client.continuation_bundle_",
+        ClientRefusal(
+            "INVALID_INPUT",
+            _DRAFT,
+            "The continuation bundle is not a current draft; export a fresh one.",
+        ),
+    ),
+    (
+        "local_client.plan_source_unsupported:",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "PLAN_FROM_CONTROLS_A_DRAFT_OR_A_PREVIEW",
+            "local_client.plan_source_unsupported",
+        ),
+    ),
+    (
+        "local_client.request_timeout_outside_0_600",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "SET_REQUEST_TIMEOUT_BETWEEN_0_AND_600_SECONDS",
+            "--request-timeout is seconds of HTTP waiting, above 0 and at most 600.",
+        ),
+    ),
+    (
+        "local_client.next_from_invalid",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "GIVE_--next-from_WITH_--list-next",
+            "--next-from N pages the listing --list-next prints, from its Nth entry (0 or "
+            "more); give both, or neither.",
+        ),
+    ),
+    (
+        "local_client.max_wait_invalid",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "SET_MAX_WAIT_ABOVE_0_SECONDS_OR_OMIT_IT",
+            "cli.max_wait_invalid",
+        ),
+    ),
+    (
+        "local_client.each_stage_needs_task",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "GIVE_--each-stage_WITH_--task",
+            "--each-stage returns as one Task verifies each stage; name the Task with --task.",
+        ),
+    ),
+    (
+        "local_client.wait_subject_required",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "NAME_ONE_TASK_OR_ONE_GOAL",
+            "`activity wait` follows one --task or one --goal.",
+        ),
+    ),
+    (
+        "local_client.codex_queue_unavailable",
+        ClientRefusal(
+            "INVALID_INPUT",
+            refusal_words("local_client.codex_queue_unavailable")["next_action"],
+            refusal_words("local_client.codex_queue_unavailable")["detail"],
+        ),
+    ),
+    (
+        "local_client.each_stage_never_wakes",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "FOLLOW_EACH_STAGE_IN_THE_TURN",
+            "A Codex wake comes once, when the Task ends, needs a decision or is deferred; "
+            "--each-stage never wakes. Follow each stage inside the turn.",
+        ),
+    ),
+    (
+        "local_client.first_use_date_invalid",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "SEND_THE_DATE_AS_YYYY_MM_DD",
+            "The date is not a calendar date written YYYY-MM-DD, so nothing was opened. Send "
+            "the date the person named in that form.",
+        ),
+    ),
+    (
+        "local_client.first_use_date_outside_calendar",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "ASK_FOR_A_DATE_THE_CALENDARS_PLAN",
+            "The exchange calendars plan no session on or after this date, so its positions "
+            "have no entry session and nothing was opened. Ask the person for a date the "
+            "calendars plan.",
+        ),
+    ),
+    (
+        "local_client.first_use_setup_missing",
+        ClientRefusal(
+            "REFUSED",
+            "RUN_THE_SETUP_COMMANDS_THEN_THIS_AGAIN",
+            "first_use.setup_missing.checkout",  # release folders use `refusal_words`
+        ),
+    ),
+    (
+        "local_client.first_use_completed",
+        ClientRefusal(
+            "REFUSED",
+            "PLAN_THE_DAILY_UPDATE",
+            "This project's first use is complete and its strategy runs forward in the "
+            "`workspace` named here, so a sentence for a later date is that workspace's daily "
+            "update, never a second first use; nothing was opened. Run `next_command`, or send "
+            "the offered `plan` in that same workspace: it plans the update for the sentence's "
+            "date. If the person asks for separate new research instead, ask them in one line "
+            "and, on their yes, run the same command again with --new-research.",
+        ),
+    ),
+    (
+        "local_client.codex_notify_needs_task",
+        ClientRefusal(
+            "INVALID_INPUT",
+            "REGISTER_THE_GOALS_CURRENT_TASK",
+            "A Codex wake follows one Task, never a goal: register the goal's unfinished Task "
+            "this answer offers; a goal wait stays inside the turn.",
+        ),
+    ),
+    (
+        "local_client.response_not_",
+        ClientRefusal(
+            "REFUSED",
+            _INSPECT,
+            "The Host's answer is not one this client can read, so the outcome is unknown. "
+            "Inspect the same Task before sending work again.",
+        ),
+    ),
+)
+_OTHER = ClientRefusal(
+    "REFUSED",
+    _INSPECT,
+    "The request was refused before an owner answered; inspect the same Task before sending "
+    "work again.",
+)
+
+
+def task_exit_words(task: object, lifecycle: str) -> str:
+    """Name the review Task separately from the successful answer submission."""
+    return f"The review's Task {task} is {lifecycle}; your submission exits OK (exit 0). "
+
+
+def client_refusal(code: str) -> ClientRefusal:
+    """The outcome, next action and words of a refusal the client raised itself."""
+    if code in {
+        "local_client.workspace_context_mismatch",
+        "local_client.bundle_workspace_invalid",
+        "local_client.short_reference_ambiguous",
+        "local_client.short_reference_unknown",
+    }:
+        words = runtime_json(REFUSAL_WORDS_RESOURCE)[code]
+        return ClientRefusal("INVALID_INPUT", words["next_action"], words["detail"])
+    if code == "agent_bundle.answer_settled":
+        return ClientRefusal(
+            "REFUSED",
+            "RETURN_THE_RECEIPT_TO_YOUR_LEAD",
+            "The Host already received this answer from another copy of the workspace. "
+            "Return the first submission's receipt to your lead.",
+        )
+    if code in {"agent_bundle.not_prepared", "workspace_backup.generation_before_blake3"}:
+        words = refusal_words(code)
+        return ClientRefusal("REFUSED", words["next_action"], words["detail"])
+    if code in {HOST_RESIDENT_INVALID, "observation.question_scope_invalid"}:
+        words = refusal_words(code)
+        return ClientRefusal("INVALID_INPUT", words["next_action"], words["detail"])
+    if code == "local_client.output_exists_choose_another_path" and _RETRY.get() != "runnable":
+        # Words only what the retry backs: a command without its stdin, or no command at all.
+        detail = "read.summary_output_for_stdin" if _RETRY.get() == "stdin" else None
+        family = client_refusal("local_client.output_")
+        return family if detail is None else family._replace(detail=detail)
+    for prefix, refusal in _CLIENT_REFUSALS:
+        # A prefix ends in `_`, `:` or `.`: a code's family, a code's subjects, an owner's codes.
+        if code == prefix or (prefix.endswith(("_", ":", ".")) and code.startswith(prefix)):
+            words = catalog_words().get(refusal.detail)
+            return refusal._replace(detail=words["en"]) if words else refusal
+    return _OTHER
+
+
+READ_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "RESEARCH_STRATEGY_READBACK",
+        "FEATURE_CATALOG_CONTROLS",
+        "FEATURE_CATALOG_READBACK",
+        "FEATURE_CATALOG_BUILD_READBACK",
+        "FEATURE_TRIAL_READBACK",
+        "FEATURE_TRIALS",
+        "RESEARCH_STRATEGY_CONTROLS",
+        "GOAL_SCHEMA",
+        "GOAL_LIST",
+        "GOAL_SHOW",
+        "GOAL_NARRATIVE",
+        "REFLECTION_READ",
+        "GOAL_PROFILE",
+        "GOAL_REFERENCE",
+        "GOAL_EXPORT",
+        "GOAL_CONTINUE",
+        "COMPARE",
+        "CONTROLS",
+        "CRO_REVIEW_DOSSIER",
+        "CRO_REVIEW_FINDING",
+        "DATA_ISSUES",
+        "DATA_UPDATE_READBACK",
+        "COMMITTEE_READ",
+        "PLUGIN_LIST",
+        "ROAD_PROPOSE",
+        "EVIDENCE_CRO",
+        "EVIDENCE_CRO_EXPORT",
+        "EVIDENCE_DOCUMENTS",
+        "EVIDENCE_LEDGER",
+        "EVIDENCE_PACKET",
+        "EXPERIMENTS",
+        "EXPERIMENT_COMPARE",
+        "EXPERIMENT_ALPHA_COMPARE",
+        "EXPERIMENT_CONTROLS",
+        "EXPERIMENT_DECLARATION_CONVERT",
+        "EXPERIMENT_CURATION",
+        "EXPERIMENT_DELIVERY_EXPORT",
+        "EXPERIMENT_DRAFT",
+        "EXPERIMENT_EXPORT",
+        "EXPERIMENT_FOUNDATIONS",
+        "EXPERIMENT_FOUNDATION_DRAFT",
+        "EXPERIMENT_FOUNDATION_EXPORT",
+        "EXPERIMENT_FOUNDATION_READBACK",
+        "EXPERIMENT_FOUNDATION_SUMMARY",
+        "EXPERIMENT_PORTFOLIO_DRAFT",
+        "EXPERIMENT_PREVIEW_READBACK",
+        "EXPERIMENT_READBACK",
+        "EXPERIMENT_SUMMARY",
+        "EXPERIMENT_REPLAY",
+        "EXPERIMENT_RISK_EXPORT",
+        "EXPERIMENT_RISK_LINKS",
+        "EXPORT",
+        "FINALIZATION",
+        "PORTFOLIO_UPDATE_READBACK",
+        "PORTFOLIO_READBACK",
+        "REPORT",
+        "RESEARCH_HISTORY",
+        "EXPERIENCE_READ",
+        "EXPERIENCE_BRIEF",
+        "EXPERIENCE_CLASS",
+        "EXPERIENCE_RECALL",
+        "EXPERIENCE_SQL",
+        "RESEARCH_INPUTS",
+        "RESEARCH_INPUT_READBACK",
+        "MODEL_TRAINING_INPUT_READBACK",
+        "RESEARCH_UPDATE_AUTOMATION_READBACK",
+        "RESEARCH_UPDATE_READBACK",
+        "RESULTS",
+        "STATUS",
+        "STORAGE_CAP_SHOW",
+        "STORAGE_READBACK",
+        "TASK_RECOVERY",
+        "TASK_GUARDIAN",
+        "TASK_INCIDENTS",
+        "STRATEGY_CALIBRATION_READBACK",
+        "STRATEGY_SCORE_READBACK",
+        "TASKS",
+        "UPGRADE_OVERVIEW",
+        "NETWORK_ACCESS",
+        "EVIDENCE_CONSENT",
+        "USAGE_READING",
+        "ANALYST_READS",
+        "PENDING_DECISIONS",
+        "WORKSPACE_PREPARE_READBACK",
+        "PREPARATION_PREVIEW",
+        "ACTIVITY_REFUSALS",
+        "ACTIVITY_LIST",
+        "ACTIVITY_RECENT",
+        "CPU_BUDGET_SHOW",
+        "WORKSPACE_BACKUPS",
+        "MODEL_EXTENSIONS",
+        "FEATURE_EXTENSIONS",
+        "FEATURE_REVIEW",
+        "OPERATION_LIST",
+        "WORKSPACE_SHOW",
+    }
+)
+"""Operations that change nothing and are never recorded as activity.
+
+The browser polls several of these every few seconds; recording them would fill
+the ledger with the observer's own reads. A refused read is still not activity:
+the caller already holds the refusal.
+"""
+
+
+CHECKED: Final = "The workspace checked is {subject}; serve it with {subject}."
+OTHER_BOUND: Final = (
+    "This Session is bound to another workspace, {subject}: name that one with --workspace to "
+    "use its Host."
+)
+
+
+def add_residency_options(parser: ArgumentParser) -> None:
+    """Expose the same launch mode switches at both Host entry points."""
+    residency = parser.add_mutually_exclusive_group()
+    residency.add_argument(
+        "--resident", action="store_true", help="Keep the Host resident after it becomes idle."
+    )
+    residency.add_argument(
+        "--no-resident", action="store_true", help="Use the default idle shutdown for this launch."
+    )
+
+
+def terminal_serve_command(
+    workspace: Path | None,
+    *,
+    port: int = 0,
+    new_research: bool = False,
+) -> list[str]:
+    """The same documented serve action for configure and a Host's terminal refusal."""
+    prefix = command_prefix()
+    if prefix[0] == "alphalattice" and shutil.which("alphalattice") is None:
+        sibling = Path(sys.executable).with_name(
+            "alphalattice.exe" if os.name == "nt" else "alphalattice"
+        )
+        if sibling.is_file():
+            prefix = (str(sibling.absolute()), *prefix[1:])
+    return [
+        *prefix,
+        "--lang",
+        ANSWER_LANGUAGE.get(),
+        "--workspace",
+        "<dir>" if workspace is None else str(workspace.resolve()),
+        "serve",
+        "--port",
+        str(port),
+        "--no-browser",
+        "--detach",
+        *(["--new-research"] if new_research else []),
+    ]
+
+
+def host_checked(detail: str, workspace: Path) -> str:
+    """A no-Host answer's words, naming the workspace it checked and how to serve it.
+
+    Args:
+        detail: The refusal's own words.
+        workspace: The workspace the client looked for a Host in.
+
+    Returns:
+        The words in the command's language, with the Session's bound workspace where another.
+    """
+    checked, bound = workspace.resolve(), BOUND_WORKSPACE.get()
+    serve = [*command_prefix(), "--workspace", str(checked), "serve", "--no-browser", "--detach"]
+    words = str(worded(CHECKED)).replace("{subject}", str(checked), 1)
+    words = words.replace("{subject}", f"`{join(serve, shell())}`")
+    if bound not in {None, checked}:
+        words += " " + str(worded(OTHER_BOUND)).replace("{subject}", str(bound))
+    return f"{worded(detail)} {words}"
+
+
+def _no_host_recovery(
+    refusal: ClientRefusal, workspace: Path, project: Path | None
+) -> tuple[ClientRefusal, dict[str, Any]]:
+    """Offer the existing start and keep the same launcher and binding for the retry."""
+    checked = workspace.resolve()
+    root = data_root().resolve()
+    prefix = list(entry(checked, ("--data-root", str(root)), full=True, recover_host=True))
+    retry = str(worded("cli.host_retry_with_launcher")).format(prefix=join(prefix, shell()))
+    argv = [*prefix, "serve", "--no-browser", "--detach"]
+    session = agent_session(cli_invocation.environment())
+    requests: dict[str, Any] = {"retry": {"prefix": prefix}}
+    facts: dict[str, Any] = {"next_requests": requests}
+    if os.name == "nt" and session is not None and session[0] == "codex":
+        project = project if project is not None else cli_invocation.cwd().resolve()
+        if _held_start_uses_root(checked, project, root):
+            action = "SERVE_WITH_THE_MCP_TOOL"
+            requests["serve"] = {
+                "mcp_tool": {
+                    "server": "alphalattice",
+                    "name": "serve_workspace",
+                    "arguments": {"workspace": str(checked)},
+                }
+            }
+            detail = str(worded("host.start.codex_mcp"))
+        else:
+            action = "RUN_TERMINAL_COMMAND_FROM_ANOTHER_TERMINAL"
+            facts["terminal_command"] = argv
+            detail = str(worded("cli.host_start_in_person_terminal")).format(
+                command=join(argv, shell()), project=project
+            )
+    else:
+        action = refusal.next_action
+        requests["serve"] = {"argv": argv}
+        detail = str(worded("cli.host_start_with_launcher")).format(command=join(argv, shell()))
+    if (bound := BOUND_WORKSPACE.get()) not in {None, checked}:
+        detail += " " + str(worded(OTHER_BOUND)).replace("{subject}", str(bound))
+    return refusal._replace(detail=f"{detail} {retry}", next_action=action), facts
+
+
+def _held_start_uses_root(workspace: Path, project: Path, root: Path) -> bool:
+    """Offer a held start only when it can serve the same workspace and data root."""
+    if not workspace_in_project(workspace, project):
+        return False
+    try:
+        held = held_serve_data_root(workspace, project)
+        return held is not None and held.is_absolute() and held.resolve() == root
+    except (WorkspaceDataRootRefusal, OSError, RuntimeError):
+        return False
+
+
+def _task_read_after_delivery(document: Mapping[str, Any]) -> dict[str, Any]:
+    task = document.get("task_id")
+    return {"operation": "STATUS", "task_id": task} if task else {"operation": "TASKS"}
+
+
+def client_failure(
+    code: str,
+    document: Mapping[str, Any],
+    cause: BaseException | None,
+    request_timeout: float,
+    answered: bool,
+    workspace: Path | None = None,
+    *,
+    sent_work: Mapping[str, Any] | None = None,
+    project: Path | None = None,
+) -> tuple[ClientRefusal, dict[str, Any]]:
+    """Offer a lost read or keyed member submit again; inspect other work before resending."""
+    known: dict[str, Any] = {}
+    key = document.get("committee_key")
+    member_retry = (
+        code == DELIVERY_LOST
+        and not answered
+        and document.get("operation") == "AGENT_ANSWER_SUBMIT"
+        and isinstance(key, str)
+        and re.fullmatch(r"[0-9a-f]{32}", key) is not None
+        and isinstance(document.get("agent_answer"), dict)
+        and bool(document.get("bundle_directory"))
+    )
+    if code == "local_client.document_unreadable":
+        known = {"next_requests": {"schema": schema_request(document.get("operation"))}}
+    elif code.startswith("local_client.review_answers_missing:"):
+        # The named strategy's last published review, read with its own date.
+        package = code.partition(":")[2]
+        last = {"history_kind": "CRO_REVIEW", "history_limit": 1, "strategy_package_id": package}
+        known = {"next_requests": {"last_review": {"operation": "RESEARCH_HISTORY", **last}}}
+    elif code == ROAD_WAIT_EXPIRED:
+        known = {
+            "wait_status": "MAX_WAIT_REACHED",
+            "next_requests": {"retry": dict(document)},
+        }
+    elif code in {"local_client.flow_deadline", "local_client.first_use_progress_full"}:
+        known = {"next_requests": {"read": _task_read_after_delivery(document)}}
+    elif code in {HOST_ABORTED, TREE_MEMORY_LIMIT}:
+        known = {
+            "transport_state": "CONFIRMED_HOST_LOSS",
+            "host_end_cause": code,
+            "next_requests": {"read": _task_read_after_delivery(document)},
+        }
+    elif code == DELIVERY_LOST:
+        read = not answered and document.get("operation") in READ_OPERATIONS
+        code = "local_client.connection_lost_read" if read else code
+        known = {
+            "transport_state": "AMBIGUOUS",
+            "transport_reason": "HTTP_WAIT_EXPIRED"
+            if isinstance(cause, TimeoutError)
+            else "CONNECTION_INTERRUPTED",
+            "request_timeout_seconds": request_timeout,
+            "operation_outcome": "UNKNOWN",
+            "guidance": (
+                "--request-timeout may increase this read's HTTP waiting."
+                if read
+                else "Inspect the same Task before resubmitting work. For a read-only "
+                "request, --request-timeout may increase HTTP waiting, not the Task budget."
+            ),
+        }
+        if read:
+            known["next_requests"] = {"read": dict(document)}
+        elif not member_retry and (not answered or document.get("task_id")):
+            known["next_requests"] = {"read": _task_read_after_delivery(document)}
+    refusal = client_refusal(code)
+    if code == DELIVERY_LOST and isinstance(cause, TimeoutError):
+        refusal = refusal._replace(detail=str(worded("local_client.request_deadline_ambiguous")))
+    if member_retry:
+        refusal = ClientRefusal(
+            "NO_HOST",
+            "RESEND_THE_SAME_KEYED_SUBMISSION",
+            "The submission outcome is unknown. Run the same bundle submit with its key and "
+            "unchanged answer file once; if still refused, return the failure code to your lead.",
+        )
+        known["guidance"] = "Resend the same keyed bundle submission once; change nothing."
+        if workspace is not None:
+            checked, bound = workspace.resolve(), BOUND_WORKSPACE.get()
+            detail = f"{refusal.detail} The workspace checked is {checked}."
+            if bound not in {None, checked}:
+                detail += " " + str(worded(OTHER_BOUND)).replace("{subject}", str(bound))
+            refusal = refusal._replace(detail=detail)
+    elif code == "local_client.service_not_running" and (answered or sent_work is not None):
+        refusal = refusal._replace(
+            next_action=_INSPECT, detail=str(worded("cli.host_inspect_work"))
+        )
+        known["next_requests"] = {
+            "read": _task_read_after_delivery(document if sent_work is None else sent_work)
+        }
+    elif workspace is not None and code == "local_client.service_not_running":
+        refusal, known = _no_host_recovery(refusal, workspace, project)
+    elif workspace is not None and refusal.outcome == "NO_HOST":
+        refusal = refusal._replace(detail=host_checked(refusal.detail, workspace))
+    return refusal, known
+
+
+def envelope(
+    *,
+    operation: str | None,
+    outcome: Outcome,
+    body: dict[str, Any] | None,
+    elapsed_seconds: float,
+    display: dict[str, Any] | None = None,
+    status: str | None = None,
+    failure_code: str | None = None,
+    detail: str | None = None,
+    request: Mapping[str, Any] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Wrap an owner answer in the CLI's stable envelope.
+
+    Args:
+        operation: The operation sent, if one was admitted.
+        outcome: The CLI outcome category.
+        body: The owner's full answer, when available.
+        elapsed_seconds: The command's elapsed time.
+        display: Optional compact projection to show under ``data``.
+        status: Optional status override for a client-side answer.
+        failure_code: Optional client-side failure code.
+        detail: Optional client-side explanation.
+        request: The sent fields, used only to match announced interface retirements.
+        extra: Additional stable envelope fields.
+
+    Returns:
+        The answer with status, failure, next requests, and timing beside data.
+    """
+    owner = body or {}
+    if detail is None and operation == "GOAL_SUBMIT" and owner.get("status") == "INCOMPLETE":
+        detail = next(
+            (item["detail"] for item in owner.get("missing", ()) if "detail" in item), None
+        )
+    if (
+        operation == "AGENT_ANSWER_SUBMIT"
+        and not refused(owner)
+        and owner.get("answer_status", owner.get("status")) in {"ACCEPTED", "DONE"}
+    ):
+        outcome = "OK"  # Submission succeeded; outcome_of still follows the review Task.
+    titles: dict[str, str] = {}
+    if body is not None:
+        from alphalattice.interface.local_application.labels import (  # lazy: installed names
+            titles_in,
+        )
+
+        # What it installs, named by the label table beside the ids the answer keeps.
+        titles = titles_in(body, chinese=ANSWER_LANGUAGE.get() == "zh")
+    return cli_answer(
+        operation=operation,
+        outcome=outcome,
+        body=body,
+        elapsed_seconds=elapsed_seconds,
+        display=display,
+        status=status,
+        failure_code=failure_code,
+        detail=detail,
+        request=request,
+        titles=titles,
+        launches=SESSION_LAUNCHES.get(),
+        owner_refusal=refusal_code(owner),
+        present=worded,
+        project_error=error_projection,
+        notices=deprecation_notices,
+        extra=extra | ({"workbench": offer} if (offer := WORKBENCH_OFFER.get()) else {}),
+    )
+
+
+STEP_FIELDS: Final = (
+    "status",
+    "next_action",
+    "detail",
+    "failure_code",
+    "configuration_field",
+    "configuration_file",
+    "waiting_on",
+    "wait_status",
+    "next_commands",
+    "next_templates",
+    "pm_key",
+)
+"""An answer's step, which every printed answer leads with: where it stands, the next move and
+its exact commands, whom a wait waits on, and the key a role's next command needs."""
+
+
+def answer_json(
+    answer: Mapping[str, Any], *, default: Callable[[object], Any] | None = None
+) -> str:
+    """Serialize the command's displayed answer as JSON."""
+    return json.dumps(display_answer(answer, default=default), default=default)
+
+
+def display_answer(
+    answer: Mapping[str, Any], *, default: Callable[[object], Any] | None = None
+) -> dict[str, Any]:
+    """Place the answer's step first, then its envelope metadata, then data, without changing
+    keys or values: an agent that reads only the head of the line still has its next move.
+    The step fields the owner keeps in `data` (a PM's key, a wait's status) lead `data`, and a
+    compact display's own `data`, where they live."""
+    leading = (*STEP_FIELDS, "task_id", "operation", "outcome", "workbench", "output_file")
+    fields = {**{name: answer[name] for name in leading if name in answer}, **answer}
+    if "data" in fields:
+        data = _step_first(fields.pop("data"))
+        if isinstance(data, dict) and "data" in data:
+            data["data"] = _step_first(data["data"])
+        fields["data"] = data
+    if READ_VIEW.get()[0] == "full" and "surface_version" not in fields:
+        fields.update(deprecation_notices(fields.get("operation"), fields, {}))
+    if READ_VIEW.get()[0] == "summary":
+        render = READ_VIEW.get()[2]
+        assert render is not None
+        fields = render(fields, default=default)
+    return fields
+
+
+def _step_first(part: Any) -> Any:
+    """A mapping with its step fields first, its keys and values unchanged; anything else as is."""
+    if not isinstance(part, dict):
+        return part
+    return {**{name: part[name] for name in STEP_FIELDS if name in part}, **part}
+
+
+@functools.cache
+def _zh() -> Mapping[str, str]:
+    """The Chinese table's entries; a context-prefixed key (`tp|Queued`) is a page's own."""
+
+    def decoded(literal: str) -> str:
+        return str(json.loads(literal) if literal.startswith('"') else ast.literal_eval(literal))
+
+    text = _ZH_TABLE.read_text(encoding="utf-8")
+    return MappingProxyType(
+        {decoded(key): decoded(value) for key, value in _ZH_ENTRY.findall(text)}
+    )
+
+
+def worded(detail: str | None) -> str | None:
+    """An answer's detail in the command's language (`ANSWER_LANGUAGE`, U19).
+
+    Args:
+        detail: English source text or a registered MESSAGE id.
+
+    Returns:
+        The id's requested locale, or legacy Chinese under `--lang zh`; unregistered
+        source text stays unchanged. A PERSON_QUESTION id is never a message lookup.
+    """
+    if detail is None:
+        return None
+    words = catalog_words().get(detail)
+    if words is not None:
+        return words["zh-CN" if ANSWER_LANGUAGE.get() == "zh" else "en"]
+    return _chinese(detail) if ANSWER_LANGUAGE.get() == "zh" else detail
+
+
+def _chinese(detail: str) -> str:
+    """Read a sentence or subject part through the same Chinese keys."""
+    table = _zh()
+    if detail in table:
+        return table[detail]
+    # A filled sentence reads through its template, as the page does.
+    for template, words in _zh_templates():
+        found = template.fullmatch(detail)
+        if found is not None:
+            # Each slot in its turn, as the page fills them (a second slot read English).
+            for part in found.groups():
+                subject = "\uff1b".join(_chinese(need) for need in part.split("; "))
+                words = words.replace("{subject}", subject, 1)
+            return words
+    return detail
+
+
+@functools.cache
+def _zh_templates() -> tuple[tuple[re.Pattern[str], str], ...]:
+    """Registered and legacy subject templates, one group per slot."""
+    return tuple(
+        (re.compile(re.escape(key).replace(re.escape("{subject}"), "(.+?)")), value)
+        for key, value in (
+            dict(_zh()) | {k: v["zh-CN"] for k, v in catalog_words().items()}
+        ).items()
+        if "{subject}" in key
+    )
+
+
+def schema_request(operation: str | None = None) -> dict[str, str]:
+    """Read the known operation's form, or discover the whole catalogue."""
+    return {"operation": "OPERATION_LIST", **({"schema_operation": operation} if operation else {})}
+
+
+def operation_schema(
+    schema: dict[str, Any],
+    fields: list[str],
+    *,
+    operation: str | None = None,
+    required: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Keep the selected fields and their transitive definitions."""
+    properties = {name: schema["properties"][name] for name in fields}
+    if operation is not None:
+        properties["operation"] = {
+            "type": "string",
+            "const": operation,
+            "description": "This operation, by its name.",
+        }
+    for name in required:
+        spec = properties[name]
+        if "anyOf" in spec:
+            kept = [option for option in spec["anyOf"] if option.get("type") != "null"]
+            spec = {k: v for k, v in spec.items() if k not in {"anyOf", "default"}}
+            properties[name] = {
+                **spec,
+                **(kept[0] if len(kept) == 1 else {"anyOf": kept}),
+            }
+    definitions: dict[str, Any] = {}
+    pending: list[Any] = [properties]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            reference = value.get("$ref")
+            if isinstance(reference, str) and reference.startswith("#/$defs/"):
+                name = reference.removeprefix("#/$defs/")
+                if name not in definitions:
+                    definitions[name] = schema["$defs"][name]
+                    pending.append(definitions[name])
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    groups = command_table()["alternatives"].get(operation, [])
+    return {
+        "properties": properties,
+        "$defs": definitions,
+        **({"oneOf": [{"required": group} for group in groups]} if groups else {}),
+    }
+
+
+@functools.cache
+def command_table() -> dict[str, Any]:
+    """Read the generated CLI operation contract.
+
+    Returns:
+        Each command's operation, each operation's fields, and each field's
+        types from ``operations.json``, held by the operation registry gate.
+    """
+    table: dict[str, Any] = json.loads(
+        Path(__file__).with_name("operations.json").read_text(encoding="utf-8")
+    )
+    return table
+
+
+DECLARATION_OPERATION_EXCEPTIONS: Final = {
+    "EXPERIMENT_READBACK": "This reads a study Task's results, not its editable declaration; "
+    "study export saves the study declaration, and study show --plan saves a retained preview.",
+    "FEATURE_CATALOG_BUILD_READBACK": "This reads a Feature build Task's results, not an "
+    "editable catalog; feature controls or feature show --plan reads the catalog declaration.",
+}
+"""Non-declaration routes of shared commands: refuse --save-declaration before sending."""
+
+
+@functools.cache
+def declaration_contracts() -> dict[str, Any]:
+    """Read the registered declaration answers and their deliberate unavailable states.
+
+    Returns:
+        Each operation whose answer declares YAML or a template, with its answer contract.
+    """
+    rows: dict[str, Any] = json.loads(
+        Path(__file__).with_name("answers.json").read_text(encoding="utf-8")
+    )
+    common = rows.pop("$defs")
+    return {
+        operation: row | {"fields": [*row["fields"], *common.values()]}
+        for operation, row in rows.items()
+        if any(field["name"] in {"yaml", "template"} for field in row["fields"])
+    }
+
+
+def declaration_operations() -> frozenset[str]:
+    """Name the operations whose commands can save an editable declaration.
+
+    Returns:
+        The operation set generated from the answer registry.
+    """
+    return frozenset(declaration_contracts())
+
+
+def flag(field: str) -> str:
+    """A request field's command-line flag, as the grammar declares it (`--task`, `--file`).
+
+    Args:
+        field: The request field name.
+
+    Returns:
+        The field's flag.
+    """
+    return "--" + str(command_table()["flags"].get(field, field.replace("_", "-")))
+
+
+def choices(request: dict[str, object]) -> list[str]:
+    """The required fields a next request leaves to its reader.
+
+    An owner offering a request that still needs a choice writes the field as None (an
+    Alpha result's ``portfolio-draft`` needs its ``candidate_id``); an absent one is left too,
+    and so is a field an object's model requires that the owner's part of it leaves out (a
+    curation's ``experiment_curation.choices``).
+
+    Args:
+        request: The next request the owner offered.
+
+    Returns:
+        Each required field the request does not fill, in the registry's order.
+    """
+    table = command_table()
+    operation = str(request.get("operation"))
+    contract = table["fields"].get(operation, {})
+    left = [name for name in contract.get("required", []) if request.get(name) is None]
+    # One of an either-or pair is required (a plan's declaration, as YAML or as a document):
+    # a request giving none leaves it, named as the owner wrote it, else the first.
+    groups = table.get("alternatives", {}).get(operation, [])
+    if groups and not any(all(request.get(name) is not None for name in g) for g in groups):
+        offered = [name for group in groups for name in group if name in request]
+        left += offered[:1] or list(groups[0][:1])
+    # An object the owner fills in part leaves the rest of its model's required fields
+    # (a curation's `experiment_curation` carries its receipt, not the author's choices).
+    for name, inner in table.get("inner_required", {}).items():
+        value = request.get(name)
+        if isinstance(value, dict):
+            left += [f"{name}.{key}" for key in inner if value.get(key) is None]
+    return left
+
+
+_KINDS: Final = (
+    (bool, "boolean"),
+    (int, "integer"),
+    (float, "number"),
+    (str, "string"),
+    (dict, "object"),
+    (list, "array"),
+)
+"""Each JSON kind by the Python type that reads as it, a boolean before the integer it is."""
+
+
+def named_read(request: Mapping[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """The CLI's copy of a read's answer, naming what it read (OP15).
+
+    The request it sent, every field the operation takes that it gave as a value (a target, a
+    reference, a revision, a session, a page), or its operation alone when it gave none,
+    is kept under ``read_request``, so `--from` reads the same read again from the answer
+    alone, its whole selection included, before any next request the answer offers.
+    The Host's answer stays its owner's, byte for byte: an export's record, a measured delivery
+    and a self-hash are sealed by their owners, and a read answers alike at every entry.
+
+    Args:
+        request: The request's fields.
+        body: The owner's answer.
+
+    Returns:
+        The answer with its read's request; a refusal or another operation's answer as it is.
+    """
+    table = command_table()
+    operation = str(request.get("operation"))
+    if operation not in table["reads"] or refused(body) or "read_request" in body:
+        return body
+    allowed = set(table["fields"][operation]["allowed"])
+    given = {
+        name: shown
+        for name, value in sorted(request.items())
+        if name in allowed and (shown := _scalar(value)) is not None
+    }
+    # A read that gave no field is kept too, as its operation alone: its defaults are its
+    # selection, so `--from` reads its first page again, never the next one it offers.
+    return {**body, "read_request": {"operation": operation, **given}}
+
+
+def _scalar(value: object) -> object:
+    """A request field's value as JSON writes it, when it is a value or a list of values: a
+    text, an id, a day, a number, a truth or a validated object, or a list of them;
+    None for an absent field or an empty list."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list | tuple):
+        items = [_scalar(item) for item in value]
+        return items if items and all(item is not None for item in items) else None
+    if isinstance(value, bool | int | float):
+        return value
+    if isinstance(value, UUID | date):
+        return value.isoformat() if isinstance(value, date) else str(value)
+    return value if isinstance(value, str) and value else None
+
+
+def exit_problem(body: dict[str, Any]) -> str | None:
+    """What an answer that completes or reuses work lacks of its exit (OP18).
+
+    A reuse, an admission or a resubmission names what holds its work: its Task, or the result
+    or record it is, by an id or a hash at its top (`publication_task_id`, `observation_id`,
+    `binding_hash`), or a request it offers that names one; the goal a request counted toward
+    holds none of it.
+
+    Args:
+        body: The owner's answer.
+
+    Returns:
+        None when it names one; else the state that names none.
+    """
+    state = str(body.get("disposition") or body.get("status") or "")
+    if not (state.startswith("REUSED") or state in {"ADMITTED", "RECOVERY_RESUBMITTED"}):
+        return None
+
+    def names(value: Mapping[str, Any]) -> bool:
+        return any(
+            isinstance(found, str)
+            and found
+            and key != "attributed_goal_id"
+            and key.endswith(("_id", "_hash"))
+            for key, found in value.items()
+        )
+
+    if names(body) or any(names(request) for request in offered_requests(body).values()):
+        return None
+    return f"{state} names no Task, result or record that holds its work"
+
+
+def request_problem(request: Mapping[str, object]) -> str | None:
+    """What keeps an offered request from being one the Host accepts as it stands.
+
+    An offered request names an operation the Host answers and only fields that operation takes,
+    each of a kind the grammar declares; a field left to its reader is None or absent
+    (`choices`), never a stand-in written in its place (`<candidate_id>`).
+
+    Args:
+        request: The next request an answer offers.
+
+    Returns:
+        None when the Host accepts it as offered; else what is wrong, by field.
+    """
+    table = command_table()
+    operation = str(request.get("operation"))
+    contract = table["fields"].get(operation)
+    if contract is None:
+        return f"operation {request.get('operation')!r} is none the Host answers"
+    problems: list[str] = []
+    for name, value in request.items():
+        if name == "operation" or value is None:
+            continue
+        if name not in contract["allowed"]:
+            problems.append(f"{name} is no field of {operation}")
+            continue
+        kind = next(word for kind_type, word in _KINDS if isinstance(value, kind_type))
+        declared = set(table["types"].get(name, ()))
+        if declared and kind not in declared and not (kind == "integer" and "number" in declared):
+            problems.append(f"{name} is {kind}, not {' or '.join(sorted(declared))}")
+        pending: list[object] = [value]
+        while pending:
+            inner = pending.pop()
+            if isinstance(inner, str) and _STAND_IN.fullmatch(inner):
+                problems.append(f"{name} holds the stand-in {inner}")
+                break
+            if isinstance(inner, dict):
+                pending.extend(inner.values())
+            elif isinstance(inner, list):
+                pending.extend(inner)
+    return "; ".join(problems) or None
+
+
+def entry(
+    workspace: str | Path,
+    options: tuple[str, ...] = (),
+    *,
+    full: bool = False,
+    action: tuple[str, ...] = (),
+    recover_host: bool = False,
+) -> tuple[str, ...]:
+    """The client's own root command for one workspace, as a printed command starts.
+
+    The command uses the installed tool's prefix. It names the workspace, except the one the
+    agent session is bound to (`BOUND_WORKSPACE`), which the session's next command finds from
+    its binding; ``options`` are the caller's other global options, which its next
+    command keeps.
+
+    Args:
+        workspace: The workspace the command acts on.
+        options: The global options the caller gave besides the workspace.
+        full: Keep the explicit as-given workspace for another workspace's initial phase.
+        action: A bundle's command with the role's tool and the Host's workspace.
+        recover_host: Use the tool installation when a checkout shadows it.
+
+    Returns:
+        The command, the workspace flag with its value unless bound, and the options.
+    """
+    prefix = command_prefix(recover_host=True) if recover_host else command_prefix(action=action)
+    if full:
+        return (*prefix, "--workspace", str(workspace), *options)
+    resolved = Path(workspace).resolve()
+    if not action and BOUND_WORKSPACE.get() == resolved:
+        return (*prefix, *options)
+    return (*prefix, "--workspace", str(resolved), *options)
+
+
+# Enable when the successor comparison and proposal routes are available.
+REFLECTION_OFFERS_ENABLED = False
+
+
+def reflection_offer(field: str, value: str) -> dict[str, dict[str, str]]:
+    """Project a filled request from the caller's already-held terminal answer."""
+    if not REFLECTION_OFFERS_ENABLED:
+        return {}
+    return {"reflect": {"operation": "REFLECTION_READ", field: value}}
+
+
+def command(
+    request: dict[str, object],
+    *,
+    prefix: tuple[str, ...] | None = None,
+    quoting: str | None = None,
+) -> str | None:
+    """A next request as the command that sends it; None for an operation the CLI lacks.
+
+    A request that leaves a choice (`choices`) is a template. The placeholder is quoted
+    as one argument, including any fields the owner already filled inside an object.
+    A person's confirmation is written as the CLI relays it: their words to
+    give after ``--person-said``, the question as asked, its code and id; the CLI binds the
+    decision hash.
+
+    Args:
+        request: The next request the owner offered.
+        prefix: What the command starts with, the checkout's entry (`entry`) when known.
+        quoting: ``powershell`` or ``posix``; the current `shell` when None.
+
+    Returns:
+        The command line, every part quoted for the shell, or None.
+    """
+    prefix = command_prefix() if prefix is None else prefix
+    operation = str(request.get("operation"))
+    table = command_table()
+    names = {op: name for name, ops in table["commands"].items() for op in ops}
+    if operation not in names:
+        return None
+    left = choices(request)
+    # A choice inside an object is given inside that object, so its flag takes the object
+    # whole, the part the owner filled shown and the fields to give named.
+    inside = {name.split(".", 1)[0] for name in left if "." in name}
+    shown = table["positional"].get(operation)
+    parts = [*prefix, *names[operation].split(" ")]
+    last: list[str] = []
+    if isinstance(request.get(shown), str) and shown not in left:
+        # A positional the parser would read as an option comes last, after `--`.
+        given = _given(str(request[shown]))
+        if given.startswith("-") and not left:
+            last = ["--", given]
+        else:
+            parts.append(given)
+    for key, value in request.items():
+        if key in {"operation", shown} or value is None or key in inside:
+            continue
+        if key in table["primary"] and isinstance(value, str):
+            # A declaration's text is continued from its answer (`--from`), not printed.
+            return None
+        if key == "person_confirmation":
+            parts.extend(_relayed(value))
+            continue
+        given = _given(value) if isinstance(value, str) else _json(value)
+        # A value the parser would read as an option is joined to its flag.
+        parts += [f"{flag(key)}={given}"] if given.startswith("-") else [flag(key), given]
+    parts += last
+    chosen = quoting or shell()
+    for name in left:
+        if "." not in name:
+            if name != shown:
+                parts.append(flag(name))
+            parts.append(f"<{name}>")
+    for key in sorted(inside):
+        if key == "person_confirmation":
+            parts.extend(_relayed(request[key]))
+        else:
+            fields = ", ".join(name.split(".", 1)[1] for name in left if name.startswith(key + "."))
+            parts.extend((flag(key), f"<{key}: {_json(request[key])} with {fields}>"))
+    if chosen == "powershell" and not left and any('"' in str(p) for p in parts[len(prefix) :]):
+        # PowerShell 5.1 strips argument quotes. Pipe ASCII JSON with a BOM-free encoding
+        # scoped to this invocation, leaving the caller's $OutputEncoding unchanged.
+        whole = {key: value for key, value in request.items() if value is not None}
+        piped = json.dumps(whole, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+        # A summary of piped input saves its full answer, as the parser asks (`--output`).
+        summary = ("--view", "summary") in pairwise(prefix)
+        saved = ["--output", str(cli_invocation.unused_answer())] if summary else []
+        return with_stdin([*prefix, "request", "--file", "-", *saved], piped, chosen)
+    return join(parts, chosen)
+
+
+def with_stdin(argv: list[str], text: str, quoting: str) -> str:
+    """Offer a native command with its input attached and its argument boundaries intact."""
+    sent = join(argv, quoting, native=True)
+    if quoting == "powershell":
+        return (
+            "& { $OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            f"{_powershell(text)} | {sent}; }}"
+        )
+    return f"{join(['printf', '%s', text], quoting)} | {sent}"
+
+
+def _relayed(confirmation: object) -> list[str]:
+    """A person's words or their placeholder, with the question as asked and its identity."""
+    given = confirmation if isinstance(confirmation, dict) else {}
+    words = given.get("words")
+    fields = (
+        (
+            "--person-said",
+            words if isinstance(words, str) else "<person_confirmation: their words>",
+        ),
+        ("--asked", given.get("shown") or given.get("question")),
+        ("--question-code", given.get("question_code")),
+        ("--question-id", given.get("question_id")),
+        ("--repeat", given.get("nonce")),
+    )
+    parts: list[str] = []
+    for option, value in fields:
+        if isinstance(value, str):
+            parts += [f"{option}={value}"] if value.startswith("-") else [option, value]
+    return parts
+
+
+_RETRY: ContextVar[Literal["runnable", "stdin", "none"]] = ContextVar("retry", default="runnable")
+"""What the retry `output_retry` built last in this context backs, which the output refusal
+raised with it words (`client_refusal`): a command run as given, one whose stdin it lacks, none."""
+
+
+_STDIN_DOCUMENTS = (
+    "file",
+    "primary_file",
+    "saved_answer",
+    "from_answer",
+    "from_response",
+    "choices",
+)
+
+
+def reads_stdin(args: object) -> bool:
+    """Whether the parsed command's reader takes its input stream: a document given as `-`, or
+    a field read from `@-` (`cli._value`); never an argument's text (`--file request=-` names a
+    file)."""
+    values = vars(args).values() if hasattr(args, "__dict__") else ()
+    return any(str(getattr(args, name, None)) == "-" for name in _STDIN_DOCUMENTS) or any(
+        value == "@-" for value in values
+    )
+
+
+def output_retry(
+    line: tuple[str, ...],
+    path: Path,
+    *,
+    prefix: tuple[str, ...] | None = None,
+    stdin: bool = False,
+) -> list[str] | None:
+    """Keep the parsed command, replacing only its effective output option; `stdin` says its
+    reader took its input stream (`reads_stdin`), which the retry does not carry."""
+    parts = list(line)
+    end = parts.index("--") if "--" in parts else len(parts)
+    _RETRY.set("none")
+    for index in range(end - 1, -1, -1):
+        option, equal, _value = parts[index].partition("=")
+        if len(option) > 2 and option.startswith("--") and "--output".startswith(option):
+            parts[index : index + (1 if equal else 2)] = [f"--output={path}"]
+            entry = command_prefix() if prefix is None else prefix
+            _RETRY.set("stdin" if stdin else "runnable")
+            return [join([*entry, *parts], shell())]
+    return None
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+def _given(value: str) -> str:
+    """A text value as the CLI reads it back: `@path` reads a file, so a leading `@` is
+    doubled, the CLI's own spelling of a literal one."""
+    return "@" + value if value.startswith("@") else value
+
+
+OUTPUT_REPLACED = "Replaced the saved refusal at --output; accepted work was not overwritten."
+
+
+def output_fields(path: Path | None, *, replaced: bool = False) -> dict[str, Any]:
+    """Report a completed output write and any refusal it replaced."""
+    return (
+        {
+            "output_file": str(path.resolve()),
+            **({"output_note": worded(OUTPUT_REPLACED)} if replaced else {}),
+        }
+        if path is not None
+        else {}
+    )
+
+
+_FOLLOW_RETURNS = "when the Task ends, needs a decision or recovery, or is deferred; "
+"""Opening guidance before the host-specific way to wait."""
+
+
+def wait_event(
+    kind: str,
+    read: dict[str, Any] | None,
+    *,
+    prefix: tuple[str, ...] | None = None,
+    **facts: Any,
+) -> dict[str, Any]:
+    """The one line a waiter ends with: what happened and the command that reads it.
+
+    Args:
+        kind: What happened.
+        read: The request that reads it, or None.
+        prefix: The entry its command starts with, including its workspace.
+        facts: What the event names; a None is left out.
+
+    Returns:
+        The event, its facts and its read command.
+    """
+    return {
+        "event": kind,
+        **{key: value for key, value in facts.items() if value is not None},
+        "read": None if read is None else command(read, prefix=prefix),
+    }
+
+
+def follow_returns() -> str:
+    """When a follow returns and how this host waits for it, never by polling."""
+    session = agent_session(cli_invocation.environment())
+    way = AGENT_HOST_WAITS.get(session[0]) if session else None
+    way = way or "let your shell wait or run this in the background"
+    return f"{_FOLLOW_RETURNS}{way}, and do not poll it"
+
+
+def with_read_commands(body: dict[str, Any], prefix: tuple[str, ...]) -> dict[str, Any]:
+    """Add each recent item's opening command with the checkout entry and workspace."""
+    for group in body.get("groups", []):
+        for item in group.get("items", []):
+            if isinstance(item.get("read"), dict):
+                item["read_command"] = command(item["read"], prefix=prefix)
+    return body
+
+
+__all__ = [
+    "ANSWER_LANGUAGE",
+    "CLIENT_HEADER",
+    "EXIT_CODES",
+    "INSTANCE_HEADER",
+    "LANGUAGE_HEADER",
+    "MAXIMUM_REQUEST_BODY_BYTES",
+    "REQUEST_LANGUAGE",
+    "SCHEMA_VERSION",
+    "SESSION_LAUNCHES",
+    "WORKSPACE_HEADER",
+    "ClientRefusal",
+    "Outcome",
+    "choices",
+    "client_refusal",
+    "command",
+    "command_table",
+    "count_launch",
+    "entry",
+    "envelope",
+    "exit_problem",
+    "flag",
+    "join",
+    "named_read",
+    "offered_requests",
+    "outcome_of",
+    "refusal_code",
+    "refusal_problem",
+    "refusal_words",
+    "refused",
+    "request_problem",
+    "shell",
+    "task_exit_words",
+    "worded",
+    "worded_refusal",
+]

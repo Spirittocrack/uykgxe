@@ -1,0 +1,571 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+"""Reference-selected research delivery; existing owners verify every constituent."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Final, cast
+from uuid import UUID
+
+from pydantic_core import to_jsonable_python
+
+from alphalattice.capabilities.domain_contracts.identity import canonical_hash
+from alphalattice.control.product_host.publication.goals import GoalStore
+from alphalattice.control.product_host.research_authoring.comparison import (
+    compare_experiment_reports,
+)
+from alphalattice.control.product_host.research_authoring.risk_reports import RiskReportLinks
+from alphalattice.evidence.alternative_evidence.publication.analysis import (
+    AlternativeEvidenceAnalysisPublicationView,
+)
+from alphalattice.foundation.market_data_ops.storage.duckdb import MarketDataRepository
+from alphalattice.interface.local_application.cli_contract import REQUEST_LANGUAGE
+from alphalattice.interface.local_application.evidence_cro import ending_weight_percentages
+from alphalattice.interface.local_application.experiment_report import render_research_delivery
+from alphalattice.interface.local_application.failure_codes import located_failure
+from alphalattice.interface.local_application.message_catalog import catalog_words, language_of
+from alphalattice.interface.local_application.person_report import (
+    Question,
+    Reading,
+    page_language,
+)
+from alphalattice.interface.local_application.portfolio_research import (
+    PortfolioResearchOperationRequest,
+)
+from alphalattice.investment.portfolio_strategy_lab.reporting.static import format_book_weight
+from alphalattice.oversight.chief_risk_officer.decision.book_evidence import BookSelector
+from alphalattice.protocols.research_authoring.contracts import AuthoringError
+
+from .committee import Floor, other_objections, ruled_messages
+from .evidence_review_application import EvidenceReviewApplication
+from .evidence_review_delivery import EvidenceReviewDelivery
+from .research_experiments import ResearchExperimentApplication
+from .strategy_activation import position_basis
+
+
+def export_research_delivery(
+    *,
+    request: PortfolioResearchOperationRequest,
+    experiments: ResearchExperimentApplication,
+    review: EvidenceReviewApplication | None,
+    caller: str,
+) -> dict[str, object]:
+    """Read-only composition: no implicit latest choice, publication, fit or Task."""
+    if (
+        request.task_id is None
+        or request.portfolio_session is None
+        or request.experiment_receipt_hash is None
+    ):
+        raise AuthoringError("research_delivery.subject_required")
+    selector = BookSelector(
+        experiment_task_id=request.task_id,
+        experiment_receipt_hash=request.experiment_receipt_hash,
+        portfolio_session=request.portfolio_session,
+    )
+    # Share only already verified values during this one export. The existing
+    # review owner still asks for its reads in its original refusal-first order.
+    opened: dict[tuple[UUID, str | None], dict[str, Any]] = {}
+
+    def read(task_id: UUID, session: str | None = None) -> dict[str, Any]:
+        if task_id == request.task_id and session is None:
+            session = request.portfolio_session
+        key = task_id, session
+        if key not in opened:
+            opened[key] = experiments.readback(task_id, session)
+        return opened[key]
+
+    review_export: dict[str, Any] | None = None
+    if request.review_publication_hash is not None:
+        if review is None:
+            raise AuthoringError("research_delivery.review_runtime_unavailable")
+        review_export = EvidenceReviewDelivery(replace(review, read_experiment=read)).export_review(
+            selector, request.review_publication_hash
+        )
+        portfolio = cast(dict[str, Any], review_export["portfolio"])
+    else:
+        portfolio = read(request.task_id, request.portfolio_session)
+    if portfolio.get("status") != "EXPERIMENT_PUBLISHED" or not portfolio.get("portfolio_source"):
+        raise AuthoringError("research_delivery.completed_portfolio_required")
+    if (
+        portfolio["task_id"] != str(request.task_id)
+        or portfolio["receipt"]["receipt_hash"] != request.experiment_receipt_hash
+        or portfolio["position"]["session"] != request.portfolio_session
+    ):
+        raise AuthoringError("research_delivery.portfolio_subject_mismatch")
+
+    source = portfolio["portfolio_source"]
+    alpha = read(UUID(source["alpha_task_id"]))
+    if (
+        alpha.get("status") != "EXPERIMENT_PUBLISHED"
+        or alpha["receipt"]["receipt_hash"] != source["alpha_receipt_hash"]
+        or alpha["program"]["program_hash"] != source["alpha_program_hash"]
+        or alpha["input_binding_hash"] != source["input_binding_hash"]
+        or not any(
+            v["candidate_id"] == source["candidate_id"] for v in alpha["result"]["candidates"]
+        )
+    ):
+        raise AuthoringError("research_delivery.alpha_source_mismatch")
+    alpha_source = alpha["alpha_source"]
+    factor = read(UUID(alpha_source["factor_task_id"]))
+    if (
+        factor.get("status") != "EXPERIMENT_PUBLISHED"
+        or factor["receipt"]["receipt_hash"] != alpha_source["factor_receipt_hash"]
+        or factor["input_binding_hash"] != alpha_source["factor_binding"]["binding_hash"]
+    ):
+        raise AuthoringError("research_delivery.factor_source_mismatch")
+    sections: dict[str, dict[str, Any]] = {
+        "portfolio": {"status": "PRESENT", "value": portfolio},
+        "alpha": {"status": "PRESENT", "value": alpha},
+        "factor": {"status": "PRESENT", "value": factor},
+        "foundation": {
+            "status": "NOT_PUBLISHED",
+            "detail": "No Foundation admission named by this Alpha source.",
+        },
+        "comparison": {"status": "NOT_SELECTED"},
+        "risk": {
+            "status": "NOT_SELECTED",
+            "detail": "No linked Risk report selected; this is not zero risk.",
+        },
+        "evidence_cro": {
+            "status": "NOT_SELECTED",
+            "detail": "No review selected; this is not clearance.",
+        },
+    }
+    foundation_hash = alpha_source.get("foundation_admission_hash")
+    if foundation_hash is not None:
+        foundation = experiments.operate(
+            PortfolioResearchOperationRequest(
+                operation="EXPERIMENT_FOUNDATION_READBACK",
+                foundation_admission_hash=foundation_hash,
+            ),
+            caller=caller,
+        )
+        admission = cast(dict[str, Any], foundation["admission"])
+        if (
+            admission["factor_task_id"] != str(alpha_source["factor_task_id"])
+            or admission["curation_receipt_hash"] != alpha_source["curation_receipt_hash"]
+        ):
+            raise AuthoringError("research_delivery.foundation_source_mismatch")
+        sections["foundation"] = {"status": "PRESENT", "value": foundation}
+    if request.left_task_id is not None and request.right_task_id is not None:
+        if request.task_id not in {request.left_task_id, request.right_task_id}:
+            raise AuthoringError("research_delivery.comparison_subject_mismatch")
+        try:
+            if request.left_task_id == request.right_task_id:
+                raise AuthoringError("portfolio_research.comparison_requires_two_results")
+            left = (
+                portfolio
+                if request.left_task_id == request.task_id
+                else read(request.left_task_id, request.portfolio_session)
+            )
+            right = (
+                portfolio
+                if request.right_task_id == request.task_id
+                else read(request.right_task_id, request.portfolio_session)
+            )
+            compared = compare_experiment_reports(left, right)
+            sections["comparison"] = {"status": "PRESENT", "value": compared}
+        except ValueError as error:
+            if str(error) not in {
+                "portfolio_research.comparison_requires_two_results",
+                "portfolio_research.comparison_completed_books_required",
+                "portfolio_research.comparison_input_or_support_mismatch",
+                "portfolio_research.session_outside_report",
+            }:
+                raise
+            sections["comparison"] = {
+                "status": "INCOMPATIBLE",
+                **located_failure(error, "research_delivery.comparison_incompatible"),
+                "left_task_id": str(request.left_task_id),
+                "right_task_id": str(request.right_task_id),
+            }
+    if request.risk_report_hash is not None:
+        linked = RiskReportLinks(experiments.session.workspace, read).read_link(
+            request.task_id, request.risk_report_hash
+        )
+        sections["risk"] = {
+            "status": "PRESENT",
+            "value": {key: value for key, value in linked.items() if key != "portfolio"},
+            "selected_session_covered": request.portfolio_session
+            in cast(dict[str, Any], linked["risk"])["risk_surface"]["formation_sessions"],
+        }
+    if review_export is not None:
+        # The review's stated expiry: a carried reading's is its window's, and a
+        # book read as several units has no one publication to read it from (Z1).
+        expiry = review_export["review"]["recommendation"]["evidence_expires_at"]
+        assert review is not None
+        sections["evidence_cro"] = {
+            "status": "EXPIRED"
+            if datetime.fromisoformat(expiry) < review.clock()
+            else "HISTORICAL_REVIEW",
+            "value": {
+                k: v
+                for k, v in review_export.items()
+                if k not in {"kind", "portfolio", "html", "export_hash"}
+            },
+            "source_kind": review_export["kind"],
+            "source_export_hash": review_export["export_hash"],
+        }
+    _, allowed = request.field_contract(request.operation)
+    selection = to_jsonable_python(
+        {
+            "operation": request.operation,
+            **{
+                name: getattr(request, name)
+                for name in sorted(allowed)
+                if getattr(request, name) is not None
+            },
+        }
+    )
+    snapshot: dict[str, object] = {
+        "kind": "ResearchDeliveryExport",
+        "status": "RESEARCH_DELIVERY_EXPORTED",
+        "selection": selection,
+        "input": {
+            "research_input_id": portfolio["research_input_id"],
+            "input_binding_hash": portfolio["input_binding_hash"],
+            "panel_snapshot_hash": source["panel_snapshot_hash"],
+            "outcome_snapshot_hash": source["outcome_snapshot_hash"],
+            "universe_revision": source["universe_revision"],
+        },
+        "question": request.delivery_question,
+        "question_status": "PROVIDED_FOR_THIS_DELIVERY_NOT_ORIGINAL_EXPERIMENT_INTENT"
+        if request.delivery_question
+        else "NOT_RECORDED",
+        "sections": sections,
+        "summary": {
+            "portfolio_task_id": str(request.task_id),
+            "portfolio_receipt_hash": request.experiment_receipt_hash,
+            "portfolio_session": request.portfolio_session,
+            "section_status": {name: value["status"] for name, value in sections.items()},
+            "portfolio_result": portfolio["result"],
+            "comparison_tasks": None
+            if request.left_task_id is None
+            else {
+                "left": str(request.left_task_id),
+                "right": str(request.right_task_id),
+            },
+            "risk_reference": None
+            if sections["risk"]["status"] != "PRESENT"
+            else {
+                "selected_session_covered": sections["risk"]["selected_session_covered"],
+                **(
+                    {"report_window": sections["risk"]["value"]["link"]["report_window"]}
+                    if sections["risk"]["value"]["link"].get("report_window")
+                    else {}
+                ),
+                **{
+                    key: sections["risk"]["value"]["link"][key]
+                    for key in (
+                        "link_hash",
+                        "risk_formation_count",
+                        "portfolio_formation_count",
+                        "claim",
+                    )
+                },
+            },
+            "review": None
+            if review_export is None
+            else {
+                "publication_hash": review_export["review"]["publication"]["publication_hash"],
+                "route": review_export["review"]["recommendation"]["route"],
+                "completeness": review_export["review"]["recommendation"]["review_state"],
+                "coverage": review_export["review"]["dossier"]["coverage"],
+            },
+        },
+        "commentary": [v.model_dump(mode="json") for v in request.delivery_commentary or ()],
+        "commentary_provenance": {
+            "submitted_by": caller,
+            "attribution": "CALLER_SUPPLIED_NOT_VERIFIED_HOST_IDENTITIES",
+        },
+        "next_requests": {"reopen": selection},
+        "claim": (
+            "Verified historical research with separately attributed commentary. "
+            "No winner, current advice, scientific approval or trade authority. "
+            "Optional missing sections are not zero risk."
+        ),
+    }
+    rendered = render_research_delivery(snapshot)
+    body = {**snapshot, "html": rendered}
+    return {**body, "export_hash": str(canonical_hash(body))}
+
+
+EXITS_NAMED: Final = 10
+"""How many exited positions a dated delivery's digest names; its count names them all."""
+
+
+def _digest(readback: dict[str, Any], context: dict[str, Any] | None) -> dict[str, object]:
+    """A dated delivery's digest, as the lead tells the person: the positions' summary (basis,
+    count, held weight, top holdings), the exits, the entry and holding-end sessions, and the
+    committee's verdict with its notes. Read from what the export carries, never recomputed."""
+    positions = readback.get("summary") or {}
+    schedule = readback.get("schedule") or {}
+    exits = [row["name"] for row in readback.get("exit_rows") or ()]
+    sessions = ("entry_session", "holding_end_session")
+    verdict = (context or {}).get("verdict") or {}
+    return {
+        **positions,
+        "exits_count": len(exits),
+        "exits": exits[:EXITS_NAMED],
+        **{key: schedule[key] for key in sessions if key in schedule},
+        **(
+            {"committee_verdict": {"outcome": verdict.get("outcome"), "notes": verdict.get("text")}}
+            if verdict
+            else {}
+        ),
+    }
+
+
+def _review_coverage_digest(review_export: dict[str, Any] | None) -> dict[str, object]:
+    """Name the exact selected review's read and accounted shares in the person's digest."""
+    if review_export is None:
+        return {}
+    coverage = review_export["review"]["dossier"]["coverage"]
+    reviewed, accounted = ending_weight_percentages(
+        coverage["reviewed_ending_weight_coverage"],
+        coverage.get("nothing_filed_ending_weight_coverage"),
+        coverage.get("unreached_ending_weight_coverage"),
+        percent=format_book_weight,
+    )
+    if accounted is None:
+        return {}  # Older reviews name scope without a proved split.
+    words = catalog_words()
+    return {
+        "review_coverage": {
+            "reviewed_ending_weight": {
+                "label": words["research_delivery.filings_reviewed"]["en"],
+                "value": reviewed,
+            },
+            "accounted_ending_weight": {
+                "label": words["research_delivery.read_or_checked"]["en"],
+                "value": accounted,
+            },
+        }
+    }
+
+
+def company_names(workspace: Path) -> dict[str, str]:
+    """Each symbol's company name, as the first source of the workspace's active universe
+    labels it."""
+    record = MarketDataRepository(workspace).readiness.load("us-current-index-research")
+    document = record.active_candidate_manifest_document if record else None
+    candidates = cast(list[dict[str, Any]], document["candidates"] if document else [])
+    return {
+        str(item["symbol"]): str(item["source_memberships"][0]["company_name"])
+        for item in candidates
+        if item["source_memberships"]
+    }
+
+
+def _sentence(goal_store: GoalStore | None, goal_id: object) -> str | None:
+    """The person's own sentence in the delivery's goal; None when a session's work opened it."""
+    if goal_store is None or goal_id is None:
+        return None
+    goal = goal_store.head(UUID(str(goal_id)))
+    said: str | None = goal and goal_store.question(goal, goal_store.attributed(goal.goal_id))
+    return said
+
+
+def committee_reading(floor: Floor | None) -> dict[str, Any]:
+    """What the page needs of the committee beside its commentary (`Reading`): what each question
+    asks about, the ruling that answers each message, and the objections no suggestion words.
+
+    A ruling stays with the message it answers. A stance another member's challenge settled says
+    what became of its point; any other says nothing, and so stands unanswered.
+    """
+    if floor is None:
+        return {}
+    held = {row["alias"]: row["name"] for row in floor.opened["holdings"]}
+    answered = {m["reply_to"] for m in floor.messages if m["kind"] == "PERSON_ANSWER"}
+    theirs = {m["reply_to"] for m in floor.messages if m["id"] in answered}
+    rulings = {
+        message: "ANSWERED" if message in theirs else outcome
+        for message, outcome in ruled_messages(floor).items()
+    }
+    return {
+        "questions": {
+            p["alias"]: Question(p["kind"], tuple(held[t] for t in p["targets"] if t in held))
+            for p in floor.opened["tension_points"]
+        },
+        "rulings": rulings,
+        "objections": [
+            {**item, "point_ruling": rulings[item["settled_by"]]} if "settled_by" in item else item
+            for item in other_objections(floor)
+        ],
+    }
+
+
+def _filing_addresses(
+    analyses: Sequence[AlternativeEvidenceAnalysisPublicationView],
+) -> dict[str, str]:
+    """Each filing's official address by its accession, as the review's own acquisitions record
+    its CIK and document; a filing no acquisition names has none."""
+    return {
+        filing.accession: f"https://www.sec.gov/Archives/edgar/data/{int(filing.cik)}/"
+        f"{filing.accession.replace('-', '')}/{filing.document_name}"
+        for analysis in analyses
+        if (acquired := analysis.lineage.snapshot.acquisition) is not None
+        for filing in acquired.documents
+    }
+
+
+def _reading(
+    readback: Mapping[str, Any],
+    review: EvidenceReviewApplication | None,
+    review_export: dict[str, Any] | None,
+    analyses: Sequence[AlternativeEvidenceAnalysisPublicationView],
+    floor: Floor | None,
+    companies: Mapping[str, str],
+    before: Mapping[str, str],
+) -> Reading:
+    """What a date's page is read with, beside its language: the recorded company names, the
+    shares before, the committee's questions and rulings, each cited filing's address, and
+    whether its entry or its evidence is past."""
+    opened = datetime.fromisoformat(readback["schedule"]["entry_open_at"])
+    late = position_basis("CONDITIONAL_ESTIMATE", opened, opened)  # its words once the entry opens
+    reading = Reading(
+        companies=companies,
+        before=before,
+        open_passed=any(row["basis"] == late for row in readback.get("position_rows") or ()),
+        filings=_filing_addresses(analyses),
+        **committee_reading(floor),
+    )
+    if review is None or review_export is None:
+        return reading
+    expiry = review_export["review"]["recommendation"]["evidence_expires_at"]
+    return replace(reading, expired=datetime.fromisoformat(expiry) < review.clock())
+
+
+def export_update_delivery(
+    *,
+    request: PortfolioResearchOperationRequest,
+    readback: dict[str, Any],
+    review: EvidenceReviewApplication | None,
+    committee: list[dict[str, str]] | None,
+    data_decisions: dict[str, Any] | None = None,
+    read_data_decisions: Callable[..., dict[str, Any] | None] | None = None,
+    goal_store: GoalStore | None = None,
+    floor: Floor | None = None,
+    companies: Mapping[str, str] | None = None,
+    before: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """A date's published positions as the delivery.
+
+    Its publication, the exact review it names and, once the committee closed, its floor as the
+    commentary, which the Host accepted; beside them, the data issues the Host's rule decided.
+    Its page speaks the language most of its short lines are written in, else the goal's own
+    sentence's, else the command's, and names each holding by its recorded name (`companies`)
+    beside its share before (`before`).
+    """
+    goal_id: object = (readback.get("committee_context") or {}).get("goal_id")
+    if read_data_decisions is not None:
+        records: dict[str, tuple[dict[str, object], ...]] = {}
+        if floor is None:
+            assert goal_store is not None
+            owner = goal_store.listing(
+                limit=1, cursor=None, task_id=request.update_task_id, records=records
+            ).get("current_goal")
+            goal_id = cast(dict[str, object], owner or {}).get("goal_id")
+            held = records.get(str(goal_id), ())
+            task = str(request.update_task_id)
+            cases, audits = goal_store.rule_cases(task, held), goal_store.rule_audits(task, held)
+            kept, stood = goal_store.rule_held(task, held), goal_store.rule_kept(task, held)
+            retained = goal_store.rule_retained(task, held)
+        else:
+            cases, audits, kept = floor.rule_cases, floor.rule_audits, floor.rule_held
+            stood, retained = floor.rule_kept, floor.rule_retained
+        data_decisions = read_data_decisions(
+            case_tokens=cases, audits=audits, held=kept, kept=stood, retained=retained
+        )
+    publication = readback.get("publication")
+    if not isinstance(publication, dict) or request.update_publication_hash not in (
+        publication["content_hash"],
+        publication.get("publication_hash"),
+    ):
+        raise AuthoringError("research_delivery.update_subject_mismatch")
+    subject = {  # bound by either name, exported under the one its reviews name it by
+        "update_task_id": str(request.update_task_id),
+        "update_publication_hash": publication.get("publication_hash")
+        or publication["content_hash"],
+        "position_basis": request.position_basis,
+    }
+    context = readback.get("committee_context")
+    if (
+        request.position_basis is None
+        or readback.get("review_selector") != subject
+        or (context and context.get("review_selector") != subject)
+    ):
+        raise AuthoringError("research_delivery.update_subject_mismatch")
+    selection: dict[str, object] = {
+        "operation": "EXPERIMENT_DELIVERY_EXPORT",
+        **subject,
+    }
+    review_export: dict[str, Any] | None = None
+    analyses: tuple[AlternativeEvidenceAnalysisPublicationView, ...] = ()
+    if request.review_publication_hash is not None:
+        if review is None:
+            raise AuthoringError("research_delivery.review_runtime_unavailable")
+        review_export, _view, analyses = EvidenceReviewDelivery(review).verified_read_view(
+            BookSelector(
+                update_task_id=request.update_task_id,
+                update_publication_hash=str(subject["update_publication_hash"]),
+                position_basis=request.position_basis,
+            ),
+            request.review_publication_hash,
+        )
+        selection["review_publication_hash"] = request.review_publication_hash
+    evidence: dict[str, Any] = {"status": "PRESENT" if review_export else "NOT_SELECTED"}
+    if review_export:
+        evidence["value"] = review_export
+    snapshot: dict[str, object] = {
+        "kind": "ResearchDeliveryExport",
+        "status": "RESEARCH_DELIVERY_EXPORTED",
+        "selection": selection,
+        "input": {"strategy_package_id": readback.get("strategy_package_id"), **selection},
+        "question": request.delivery_question,
+        "question_status": "PROVIDED_FOR_THIS_DELIVERY_NOT_ORIGINAL_EXPERIMENT_INTENT"
+        if request.delivery_question
+        else "NOT_RECORDED",
+        "sections": {
+            "positions": {
+                "status": "PRESENT",
+                "value": {
+                    "html": readback.get("html"),
+                    "basis": request.position_basis,
+                    **{
+                        k: readback[k]
+                        for k in ("position_rows", "exit_rows", "schedule", "date_risk")
+                        if k in readback
+                    },
+                },
+            },
+            "evidence_cro": evidence,
+        },
+        "summary": {
+            "section_status": {"positions": "PRESENT", "evidence_cro": evidence["status"]},
+            **_digest(readback, context),
+            **_review_coverage_digest(review_export),
+        },
+        "commentary": committee or [],
+        **({"committee_context": context} if context else {}),
+        **({"data_decisions": data_decisions} if data_decisions else {}),
+        "commentary_provenance": {"submitted_by": "HOST", "attribution": "COMMITTEE_FLOOR"},
+        "next_requests": {"reopen": selection},
+        "claim": (
+            "Research positions for a date, with the committee's attributed commentary. No "
+            "orders, current advice, scientific approval or trade authority."
+        ),
+    }
+    sentence = _sentence(goal_store, goal_id)
+    closed = floor if committee is not None else None  # an open floor disputes nothing yet
+    reading = _reading(
+        readback, review, review_export, analyses, closed, companies or {}, before or {}
+    )
+    asked = language_of(sentence) if sentence else REQUEST_LANGUAGE.get()
+    reading = replace(reading, language=page_language(snapshot, reading.objections, asked))
+    rendered = render_research_delivery(snapshot, reading)
+    body = {**snapshot, "html": rendered}
+    return {**body, "export_hash": str(canonical_hash(body))}
